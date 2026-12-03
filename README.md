@@ -13,6 +13,7 @@
 - **Smooth Interpolation:** Supports frame blending for fluid animation playback.
 - **PBR Compatible:** Built on top of Bevy's `StandardMaterial`, fully supporting lighting, shadows, normal maps, vertex colors, motion vectors (TAA) and the depth pre-pass.
 - **Flexible Control:** Per-entity play, pause, seek, and speed control without animation pops, plus one-shot clips with a `VatClipFinished` event.
+- **Animation Blending:** Crossfade between two animations or two different time offsets within the same animation. Requires `features = ["blending"]`.
 
 ## Installation
 
@@ -104,6 +105,48 @@ When `VatAnimator` is added to a parent such as a glTF scene root, every descend
 `StandardMaterial` is linked to it with `VatAnimatorOf` and reads its playback state. The meshes
 get no animator of their own, so `Query<&mut VatAnimator>` only sees the parents; control playback
 there. Meshes added under the parent later (for example equipment) are linked when they appear.
+
+### Blending
+
+With the `blending` feature enabled, an animator can crossfade to (or blend with) a second clip. This 
+can be either a static blend, with the blend amount being driven by the CPU, or a GPU-driven timed 
+crossfade.
+
+```toml
+bevy_open_vat = { version = "^0.20.1", features = ["blending"] }
+```
+
+<!-- needs to be ignored since we can't enable features for doctests -->
+```rust,ignore
+use bevy::prelude::*;
+use bevy_open_vat::prelude::*;
+
+fn blend(time: Res<Time>, mut animators: Query<&mut VatAnimator>, clip: Handle<VatAnimationClip>) {
+    for mut animator in &mut animators {
+        // Fade to `clip` from its start over 0.3 s; it then becomes the animator's clip.
+        animator.crossfade_to(clip.clone(), 0., 0.3, &time);
+
+        // Or hold a fixed mix of two poses. Blending a clip over itself at another time
+        // blends two frames of the same animation.
+        let current = animator.current_clip().clone();
+        animator.set_blend(current, 0.5, 0.25, &time);
+        animator.fade_blend_weight(0., 1., &time); // fading to 0 removes the blend layer
+    }
+}
+```
+
+On top of enabling the feature, blending must be enabled per-`VatAnimator`. Call 
+`VatAnimator::new(..).with_blending()`, or `.set_blending(true)`. The VAT meshes will then use 
+a variant of the vertex animation material compiled with the blend shader. The blend variant of the
+shader reads up to twice as many texels as the default, so the cheaper shader is used when blending
+is disabled.
+
+Only the primary clip triggers `VatClipFinished`; a non-looping blend layer holds its last frame.
+A timed crossfade will automatically switch the blend layer to become the primary layer when the
+crossfade duration elapses, `VatClipFinished` will trigger for the blended layer once it becomes
+the primary and then finishes.
+
+See `examples/blend_crossfade.rs`.
 
 ### Rendering notes
 
