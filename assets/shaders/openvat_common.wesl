@@ -14,11 +14,21 @@ struct VatInstanceData {
     looping: u32,
 };
 
+// A second clip mixed over the first with a weight ramping over time.
+@if(VAT_BLEND)
+struct VatBlendData {
+    layer: VatInstanceData,
+    weight_rate: f32,
+    weight_offset: f32,
+};
+
 // --- Bindings ---
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var vat_texture: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(102) var<uniform> ext: OpenVatParams;
 @group(constants::MATERIAL_BIND_GROUP) @binding(103) var<storage, read> instance_data: array<VatInstanceData>;
+@if(VAT_BLEND)
+@group(constants::MATERIAL_BIND_GROUP) @binding(104) var<storage, read> blend_data: array<VatBlendData>;
 
 // --- Utility Functions ---
 
@@ -29,6 +39,15 @@ fn get_vat_data_safe(tag: u32) -> VatInstanceData {
     }
     let safe_tag = tag % len;
     return instance_data[safe_tag];
+}
+
+@if(VAT_BLEND)
+fn get_blend_data_safe(tag: u32) -> VatBlendData {
+    let len = arrayLength(&blend_data);
+    if len == 0u {
+        return VatBlendData(VatInstanceData(0u, 0u, 0.0, 0.0, 1u), 0.0, 0.0);
+    }
+    return blend_data[tag % len];
 }
 
 // The texels to read for an instance at the given shader time, and how far to blend between them.
@@ -110,4 +129,49 @@ fn vat_normal(s: VatSample) -> vec3<f32> {
     let n_curr = vat_load(s.column, s.row_curr + half) * 2.0 - 1.0;
     let n_next = vat_load(s.column, s.row_next + half) * 2.0 - 1.0;
     return blender_to_bevy(normalize(mix(n_curr, n_next, s.blend)));
+}
+
+// --- Blended poses ---
+
+// The primary layer `a`, and an optional layer `b` mixed in by `weight`.
+// If `VAT_BLEND` is false, `weight` is always 0 and `b` is never read.
+struct VatPose {
+    a: VatSample,
+    b: VatSample,
+    weight: f32,
+};
+
+fn vat_pose(tag: u32, time: f32, uv_vat: vec2<f32>) -> VatPose {
+    let a = vat_sample(get_vat_data_safe(tag), time, uv_vat);
+    var pose = VatPose(a, a, 0.);
+    @if(VAT_BLEND) {
+        let blend = get_blend_data_safe(tag);
+        pose.weight = saturate(time * blend.weight_rate + blend.weight_offset);
+        if pose.weight > 0. {
+            pose.b = vat_sample(blend.layer, time, uv_vat);
+        }
+    }
+    return pose;
+}
+
+// The weight is uniform per instance, so these branches only skip the texture reads of a layer
+// that does not contribute.
+fn vat_pose_position(pose: VatPose, v_pos: vec3<f32>) -> vec3<f32> {
+    if pose.weight <= 0. {
+        return vat_position(pose.a, v_pos);
+    }
+    if pose.weight >= 1. {
+        return vat_position(pose.b, v_pos);
+    }
+    return mix(vat_position(pose.a, v_pos), vat_position(pose.b, v_pos), pose.weight);
+}
+
+fn vat_pose_normal(pose: VatPose) -> vec3<f32> {
+    if pose.weight <= 0. {
+        return vat_normal(pose.a);
+    }
+    if pose.weight >= 1. {
+        return vat_normal(pose.b);
+    }
+    return normalize(mix(vat_normal(pose.a), vat_normal(pose.b), pose.weight));
 }

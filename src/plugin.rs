@@ -63,6 +63,8 @@ impl Plugin for OpenVatPlugin {
                 Update,
                 (
                     compact_vat_textures,
+                    #[cfg(feature = "blending")]
+                    crate::system::sync_blend_materials,
                     link_vat_meshes,
                     auto_setup_vat_materials,
                     update_vat_aabbs,
@@ -76,5 +78,14 @@ impl Plugin for OpenVatPlugin {
                 PostUpdate,
                 (update_instance_data, track_clip_finish).before(AssetEventSystems),
             );
+
+        // A settled fade changes the animator, which the systems above must see this frame.
+        #[cfg(feature = "blending")]
+        app.add_systems(
+            PostUpdate,
+            crate::system::settle_blends
+                .before(update_instance_data)
+                .before(track_clip_finish),
+        );
     }
 }

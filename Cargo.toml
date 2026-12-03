@@ -1,6 +1,6 @@
 [package]
 name = "bevy_open_vat"
-version = "0.20.0"
+version = "0.20.1"
 edition = "2024"
 rust-version = "1.97.1"
 description = "OpenVAT (Vertex Animation Texture) plugin for Bevy"
@@ -19,6 +19,9 @@ exclude = [
 default = ["exr"]
 # OpenVAT exports EXR textures. Disable if your VAT textures use another format.
 exr = ["bevy/exr"]
+# Enables cross-fading between two animations, or two non-consecutive frames within the same animation
+# Must also be enabled per-`VatAnimator`, see `VatAnimator::with_blending`
+blending = []
 
 [dependencies]
 bevy = { version = "0.20", default-features = false, features = [
@@ -33,6 +36,10 @@ thiserror = "2.0"
 [dev-dependencies]
 argh = "0.1"
 bevy = { version = "0.20", features = ["exr", "x11", "wayland"] }
+
+[[example]]
+name = "blend_crossfade"
+required-features = ["blending"]
 
 [profile.dev.package."*"]
 opt-level = 3
