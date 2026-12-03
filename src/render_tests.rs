@@ -587,3 +587,107 @@ fn fox_animates_on_gpu_and_pauses() {
         paused.mean
     );
 }
+
+/// Blended poses on the GPU against single-clip renders of the same poses, all paused so the
+/// captures are deterministic. Also exercises switching a fox between the plain and blend
+/// material variants.
+#[cfg(feature = "blending")]
+#[test]
+fn fox_blend_matches_single_clip_poses() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut app) = try_headless_app() else {
+        return;
+    };
+    let world = app.world_mut();
+    let target = spawn_camera(
+        world,
+        Vec3::new(0., 1., 2.2),
+        Vec3::new(0., 0.4, 0.),
+        false,
+        RenderLayers::default(),
+    );
+    spawn_light(world, RenderLayers::default());
+
+    let assets = world.resource::<AssetServer>().clone();
+    let remap: Handle<RemapInfo> = assets.load("models/vat/Fox-remap_info.json");
+    let texture: Handle<Image> = assets.load("models/vat/Fox_vat.exr");
+    let run: Handle<VatAnimationClip> = assets.load("models/vat/Fox-remap_info.json#Run");
+    let walk: Handle<VatAnimationClip> = assets.load("models/vat/Fox-remap_info.json#Walk");
+    let scene = assets.load(GltfAssetLabel::Scene(0).from_asset("models/vat/Fox.glb"));
+    let (run_at, walk_at) = (0.2, 0.3);
+    let fox = world
+        .spawn((
+            WorldAssetRoot(scene),
+            Transform::from_scale(Vec3::splat(0.01)),
+            VatAnimator::new(remap, texture, run.clone())
+                .with_elapsed(run_at)
+                .paused(),
+        ))
+        .id();
+
+    run_until(&mut app, 600, |world| {
+        world
+            .query_filtered::<Entity, With<MeshMaterial3d<VatStandardMaterial>>>()
+            .iter(world)
+            .count()
+            > 0
+    });
+
+    // Changes the animator, lets it settle (material swaps, TAA-free), and captures.
+    let shoot = |app: &mut App, name: &str, change: &dyn Fn(&mut VatAnimator, &Time)| {
+        let world = app.world_mut();
+        let now = *world.resource::<Time>();
+        change(&mut world.get_mut::<VatAnimator>(fox).unwrap(), &now);
+        run_frames(app, SETTLE_FRAMES);
+        capture(app, &target, name)
+    };
+
+    let plain_run = shoot(&mut app, "blend_plain_run", &|_, _| {});
+    let plain_walk = shoot(&mut app, "blend_plain_walk", &|a, t| {
+        a.play(walk.clone(), t);
+        a.pause(t);
+        a.seek(walk_at, t);
+    });
+    let blend_0 = shoot(&mut app, "blend_weight_0", &|a, t| {
+        a.set_blending(true);
+        a.play(run.clone(), t);
+        a.pause(t);
+        a.seek(run_at, t);
+        a.set_blend(walk.clone(), walk_at, 0., t);
+        a.pause_blend(t);
+    });
+    let blend_1 = shoot(&mut app, "blend_weight_1", &|a, t| {
+        a.set_blend_weight(1., t)
+    });
+    let blend_half = shoot(&mut app, "blend_weight_half", &|a, t| {
+        a.set_blend_weight(0.5, t)
+    });
+
+    assert_no_errors();
+    let same = |a: &Image, b: &Image, what: &str| {
+        let d = diff(a, b);
+        assert!(d.mean < 0.2, "{what}: mean diff {:.3}/255", d.mean);
+    };
+    same(
+        &blend_0,
+        &plain_run,
+        "weight 0 must show the primary clip only",
+    );
+    same(
+        &blend_1,
+        &plain_walk,
+        "weight 1 must show the blend clip only",
+    );
+    assert!(
+        diff(&plain_run, &plain_walk).mean > 0.5,
+        "test poses are too similar to tell apart"
+    );
+    for (other, what) in [(&plain_run, "Run"), (&plain_walk, "Walk")] {
+        let d = diff(&blend_half, other);
+        assert!(
+            d.mean > 0.2,
+            "half blend looks like {what} alone: {:.3}/255",
+            d.mean
+        );
+    }
+}

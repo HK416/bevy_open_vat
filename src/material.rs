@@ -1,3 +1,9 @@
+#[cfg(feature = "blending")]
+use bevy::{
+    mesh::MeshVertexBufferLayoutRef,
+    pbr::{MaterialExtensionKey, MaterialExtensionPipeline},
+    render::render_resource::{RenderPipelineDescriptor, SpecializedMeshPipelineError},
+};
 use bevy::{
     pbr::{ExtendedMaterial, MaterialExtension},
     prelude::*,
@@ -12,6 +18,7 @@ pub type VatStandardMaterial = ExtendedMaterial<StandardMaterial, OpenVatExtensi
 
 /// A material extension that adds Vertex Animation Texture (VAT) support to StandardMaterial.
 #[derive(Debug, Default, Clone, Asset, AsBindGroup, Reflect)]
+#[cfg_attr(feature = "blending", bind_group_data(OpenVatKey))]
 pub struct OpenVatExtension {
     /// The VAT texture containing position and normal offsets.
     /// Read with `textureLoad`, so it needs no sampler and may use non-filterable formats
@@ -32,6 +39,33 @@ pub struct OpenVatExtension {
     /// Buffer storing per-instance animation data (e.g., current time).
     #[storage(103, visibility(vertex), read_only)]
     pub instance: Handle<ShaderBuffer>,
+
+    /// Buffer storing per-instance blend layers ([`VatBlendData`](crate::data::VatBlendData)),
+    /// indexed like `instance`. Only used when `blending` is set.
+    #[cfg(feature = "blending")]
+    #[storage(104, visibility(vertex), read_only)]
+    pub blend: Handle<ShaderBuffer>,
+
+    /// Compiles the shader with blending support (the `@if(VAT_BLEND)` flag in the shader).
+    #[cfg(feature = "blending")]
+    pub blending: bool,
+}
+
+/// Pipeline key for [`OpenVatExtension`]: which shader variant to compile.
+#[cfg(feature = "blending")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OpenVatKey {
+    /// See [`OpenVatExtension::blending`].
+    pub blending: bool,
+}
+
+#[cfg(feature = "blending")]
+impl From<&OpenVatExtension> for OpenVatKey {
+    fn from(ext: &OpenVatExtension) -> Self {
+        Self {
+            blending: ext.blending,
+        }
+    }
 }
 
 impl MaterialExtension for OpenVatExtension {
@@ -41,5 +75,19 @@ impl MaterialExtension for OpenVatExtension {
 
     fn prepass_vertex_shader() -> ShaderRef {
         OPENVAT_PREPASS_SHADER_HANDLE.into()
+    }
+
+    // Runs for the main pass and for the prepass / shadow pipelines alike.
+    #[cfg(feature = "blending")]
+    fn specialize(
+        _pipeline: &MaterialExtensionPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _layout: &MeshVertexBufferLayoutRef,
+        key: MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        if key.bind_group_data.blending {
+            descriptor.vertex.shader_defs.push("VAT_BLEND".into());
+        }
+        Ok(())
     }
 }

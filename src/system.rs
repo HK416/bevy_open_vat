@@ -15,6 +15,8 @@ use bevy::{
     render::storage::ShaderBuffer,
 };
 
+#[cfg(feature = "blending")]
+use crate::data::{VatBlendData, VatSourceMaterial};
 use crate::{
     asset::{RemapInfo, VatAnimationClip},
     data::{
@@ -69,12 +71,14 @@ type MaterialKey = (
     AssetId<StandardMaterial>,
     AssetId<Image>,
     AssetId<RemapInfo>,
+    // Whether the material is compiled with blending.
+    bool,
 );
 
 /// Converts the `StandardMaterial` of meshes driven by a `VatAnimator` (their own, or the one
 /// they are linked to with `VatAnimatorOf`) into a VAT material.
 ///
-/// One VAT material is shared per (material, texture, remap) combination; the cache holds only
+/// One VAT material is shared per (material, texture, remap, blending) combination; the cache holds only
 /// asset IDs, so a material no entity uses anymore is dropped and recreated on demand.
 pub fn auto_setup_vat_materials(
     mut commands: Commands,
@@ -103,10 +107,12 @@ pub fn auto_setup_vat_materials(
         };
         let os_remap = &remap.os_remap;
 
+        let blending = animator.uses_blend_shader();
         let cache_key = (
             mat_handle.0.id(),
             animator.vat_texture.id(),
             animator.remap_info.id(),
+            blending,
         );
         let cached = material_cache
             .get(&cache_key)
@@ -130,6 +136,10 @@ pub fn auto_setup_vat_materials(
                         max_pos: Vec3::from_array(os_remap.max),
                         frame_count: os_remap.frames,
                         instance: buffer,
+                        #[cfg(feature = "blending")]
+                        blend: buffers.add(ShaderBuffer::from(vec![VatBlendData::default()])),
+                        #[cfg(feature = "blending")]
+                        blending,
                     },
                 });
                 material_cache.insert(cache_key, mat.id());
@@ -144,11 +154,14 @@ pub fn auto_setup_vat_materials(
                 MeshMaterial3d(extended_mat),
                 VatMaterialReady,
                 MeshTag::new(0),
+                // Kept so `sync_blend_materials` can convert the mesh again.
+                #[cfg(feature = "blending")]
+                VatSourceMaterial(mat_handle.0.clone()),
             ));
     }
 
     // Drop cache entries whose source assets are gone, or whose VAT material no entity holds.
-    material_cache.retain(|(mat_id, _, remap_id), vat_id| {
+    material_cache.retain(|(mat_id, _, remap_id, _), vat_id| {
         std_materials.contains(*mat_id)
             && remap_infos.contains(*remap_id)
             && vat_materials.contains(*vat_id)
@@ -193,8 +206,7 @@ pub fn update_instance_data(
     let slots = &mut *slots;
     let mut dirty = EntityHashSet::default();
     // Slot writes grouped by material: (slot, data).
-    let mut writes: HashMap<AssetId<VatStandardMaterial>, Vec<(u32, VatInstanceData)>> =
-        HashMap::new();
+    let mut writes: HashMap<AssetId<VatStandardMaterial>, Vec<(u32, SlotData)>> = HashMap::new();
 
     // Gone meshes free their slot and leave it idle.
     let mut any_removed = false;
@@ -207,7 +219,7 @@ pub fn update_instance_data(
             writes
                 .entry(mat_id)
                 .or_default()
-                .push((slot, VatInstanceData::default()));
+                .push((slot, SlotData::default()));
         }
     }
     if any_removed {
@@ -242,7 +254,7 @@ pub fn update_instance_data(
                     writes
                         .entry(old_mat)
                         .or_default()
-                        .push((slot, VatInstanceData::default()));
+                        .push((slot, SlotData::default()));
                 }
                 let slot = slots.by_material.entry(mat_id).or_default().alloc();
                 slots.by_entity.insert(entity, (mat_id, slot));
@@ -265,7 +277,7 @@ pub fn update_instance_data(
     let loaded: HashSet<_> = clip_events.read().filter_map(loaded_clip).collect();
     if !loaded.is_empty() {
         for (source, animator, linked) in &sources {
-            if loaded.contains(&animator.current_clip().id()) {
+            if animator_clips(animator).any(|clip| loaded.contains(&clip.id())) {
                 dirty.insert(source);
                 dirty.extend(linked.into_iter().flat_map(VatAnimatedMeshes::iter));
             }
@@ -288,11 +300,7 @@ pub fn update_instance_data(
             link.and_then(|link| sources.get(link.0).ok().map(|(_, animator, _)| animator))
         });
         let data = animator
-            .and_then(|animator| {
-                clips
-                    .get(animator.current_clip())
-                    .map(|clip| animator.instance_data(clip, wrap_base))
-            })
+            .map(|animator| SlotData::new(animator, &clips, wrap_base))
             .unwrap_or_default();
         writes
             .entry(mat_handle.0.id())
@@ -300,30 +308,89 @@ pub fn update_instance_data(
             .push((tag.value, data));
     }
 
-    // Bevy re-uploads a buffer whose asset changed; same size is a plain write, a bigger one
-    // is reallocated and the material's bind group rebuilt.
     for (mat_id, entries) in writes {
         let Some(len) = slots.by_material.get(&mat_id).map(|pool| pool.len as usize) else {
             continue;
         };
-        let Some(mut buffer) = materials
-            .get(mat_id)
-            .and_then(|mat| buffers.get_mut(&mat.extension.instance))
-        else {
+        let Some(mat) = materials.get(mat_id) else {
             continue;
         };
-        let have = buffer.cast_slice::<VatInstanceData>().map_or(0, <[_]>::len);
-        if have < len {
-            // Buffers only grow, by powers of two; they are not shrunk when a crowd thins out.
-            let grow = len.next_power_of_two() - have;
-            buffer.extend_from_slice(&vec![VatInstanceData::default(); grow]);
+        write_slots(
+            &mut buffers,
+            &mat.extension.instance,
+            len,
+            entries.iter().map(|(slot, data)| (*slot, data.instance)),
+        );
+        // The blend buffer is indexed like the instance buffer, but only read by the blend shader.
+        #[cfg(feature = "blending")]
+        if mat.extension.blending {
+            write_slots(
+                &mut buffers,
+                &mat.extension.blend,
+                len,
+                entries.iter().map(|(slot, data)| (*slot, data.blend)),
+            );
         }
-        let Some(slice) = buffer.cast_slice_mut::<VatInstanceData>() else {
-            continue;
-        };
-        for (slot, data) in entries {
-            slice[slot as usize] = data;
+    }
+}
+
+/// The instance data and, if enabled, the data required for blending.
+#[derive(Clone, Copy, Default)]
+struct SlotData {
+    instance: VatInstanceData,
+    #[cfg(feature = "blending")]
+    blend: VatBlendData,
+}
+
+impl SlotData {
+    fn new(animator: &VatAnimator, clips: &Assets<VatAnimationClip>, wrap_base: f64) -> Self {
+        Self {
+            instance: clips
+                .get(animator.current_clip())
+                .map(|clip| animator.instance_data(clip, wrap_base))
+                .unwrap_or_default(),
+            #[cfg(feature = "blending")]
+            blend: animator.blend_data(
+                animator.blend_clip().and_then(|clip| clips.get(clip)),
+                wrap_base,
+            ),
         }
+    }
+}
+
+/// The clips an animator plays: its primary clip and, with blending, its blend clip.
+fn animator_clips(animator: &VatAnimator) -> impl Iterator<Item = &Handle<VatAnimationClip>> {
+    let clips = std::iter::once(animator.current_clip());
+    #[cfg(feature = "blending")]
+    let clips = clips.chain(animator.blend_clip());
+
+    clips
+}
+
+/// Writes `entries` into the slot buffer `handle`, growing it (by powers of two) to hold at
+/// least `len` slots.
+fn write_slots<T: bytemuck::Pod + Default>(
+    buffers: &mut Assets<ShaderBuffer>,
+    handle: &Handle<ShaderBuffer>,
+    len: usize,
+    entries: impl Iterator<Item = (u32, T)>,
+) {
+    // Bevy re-uploads a buffer whose asset changed. We just write if the buffer is already
+    // large enough, otherwise we reallocate to the next power of 2.
+    let Some(mut buffer) = buffers.get_mut(handle) else {
+        return;
+    };
+    let have = buffer.cast_slice::<T>().map_or(0, <[_]>::len);
+    if have < len {
+        // Buffers only grow, by powers of two, they never shrink.
+        let grow = len.next_power_of_two() - have;
+        buffer.extend_from_slice(&vec![T::default(); grow]);
+    }
+    let Some(slice) = buffer.cast_slice_mut::<T>() else {
+        return;
+    };
+    for (slot, data) in entries {
+        slice[slot as usize] = data;
     }
 }
 
@@ -442,6 +509,79 @@ pub fn track_clip_finish(
             entity,
             clip: clip.clone(),
         });
+        false
+    });
+}
+
+/// Moves meshes to the other variant of their VAT material when their animator's
+/// [`blending`](VatAnimator::set_blending) setting changes.
+///
+/// The `StandardMaterial` is a, so `auto_setup_vat_materials` converts it again
+/// with the new setting and `update_instance_data` moves it to a slot in the new material.
+#[cfg(feature = "blending")]
+pub fn sync_blend_materials(
+    mut commands: Commands,
+    changed_sources: Query<
+        (Entity, &VatAnimator, Option<&VatAnimatedMeshes>),
+        Changed<VatAnimator>,
+    >,
+    meshes: Query<(&MeshMaterial3d<VatStandardMaterial>, &VatSourceMaterial)>,
+    materials: Res<Assets<VatStandardMaterial>>,
+) {
+    for (source, animator, linked) in &changed_sources {
+        let wanted = animator.uses_blend_shader();
+        let targets =
+            std::iter::once(source).chain(linked.into_iter().flat_map(VatAnimatedMeshes::iter));
+        for mesh in targets {
+            let Ok((material, std_material)) = meshes.get(mesh) else {
+                continue;
+            };
+            let Some(material) = materials.get(&material.0) else {
+                continue;
+            };
+            if material.extension.blending != wanted {
+                commands
+                    .entity(mesh)
+                    .remove::<(MeshMaterial3d<VatStandardMaterial>, VatMaterialReady)>()
+                    .insert(MeshMaterial3d(std_material.0.clone()));
+            }
+        }
+    }
+}
+
+/// Finishes blend fades: at weight 1 the blend layer becomes the primary layer, at weight 0
+/// the blend is dropped.
+///
+/// Like `track_clip_finish`, deadlines are only recomputed for animators that changed.
+#[cfg(feature = "blending")]
+pub fn settle_blends(
+    time: Res<Time>,
+    mut animators: ParamSet<(
+        Query<(Entity, &VatAnimator), Changed<VatAnimator>>,
+        Query<&mut VatAnimator>,
+    )>,
+    mut removed: RemovedComponents<VatAnimator>,
+    mut pending: Local<EntityHashMap<f64>>,
+) {
+    for entity in removed.read() {
+        pending.remove(&entity);
+    }
+    for (entity, animator) in &animators.p0() {
+        match animator.blend_end_time() {
+            Some(at) => pending.insert(entity, at),
+            None => pending.remove(&entity),
+        };
+    }
+
+    let now = time.elapsed_secs_f64();
+    let mut query = animators.p1();
+    pending.retain(|&entity, at| {
+        if *at > now {
+            return true;
+        }
+        if let Ok(mut animator) = query.get_mut(entity) {
+            animator.settle_blend(now);
+        }
         false
     });
 }
@@ -922,5 +1062,156 @@ pub(crate) mod tests {
             .expect("converted once the material is loaded");
         let materials = app.world().resource::<Assets<VatStandardMaterial>>();
         assert_eq!(materials.get(&vat.0).unwrap().base.base_color, red);
+    }
+
+    #[cfg(feature = "blending")]
+    mod blending {
+        use super::*;
+        use bevy::time::TimeUpdateStrategy;
+        use core::time::Duration;
+
+        fn vat_material(app: &App, mesh: Entity) -> OpenVatExtension {
+            let world = app.world();
+            let material = world
+                .get::<MeshMaterial3d<VatStandardMaterial>>(mesh)
+                .expect("mesh has a VAT material");
+            world
+                .resource::<Assets<VatStandardMaterial>>()
+                .get(&material.0)
+                .unwrap()
+                .extension
+                .clone()
+        }
+
+        fn blend_buffer_of(app: &App, mesh: Entity) -> Vec<VatBlendData> {
+            app.world()
+                .resource::<Assets<ShaderBuffer>>()
+                .get(&vat_material(app, mesh).blend)
+                .unwrap()
+                .cast_slice::<VatBlendData>()
+                .unwrap()
+                .to_vec()
+        }
+
+        fn add_clip(app: &mut App, start_frame: u32) -> Handle<VatAnimationClip> {
+            app.world_mut()
+                .resource_mut::<Assets<VatAnimationClip>>()
+                .add(VatAnimationClip {
+                    start_frame,
+                    end_frame: start_frame + 2,
+                    frame_rate: 10.0,
+                    looping: true,
+                })
+        }
+
+        #[test]
+        fn test_toggling_blending_swaps_material_variant() {
+            let mut app = test_app();
+            let animator = animator(&mut app).with_blending();
+            let root = app.world_mut().spawn(animator).id();
+            let mesh = spawn_std_mesh(&mut app, Some(root));
+            app.update();
+            app.update();
+            assert_linked_to(&app, mesh, root);
+            assert!(vat_material(&app, mesh).blending);
+            let blend_material = vat_material(&app, mesh);
+
+            app.world_mut()
+                .get_mut::<VatAnimator>(root)
+                .unwrap()
+                .set_blending(false);
+            app.update();
+            app.update();
+            assert_linked_to(&app, mesh, root);
+            let plain = vat_material(&app, mesh);
+            assert!(!plain.blending);
+            assert_ne!(plain.instance, blend_material.instance);
+            // The new slot carries the animation; 20 frames at 10 fps is a 2 s clip.
+            assert_eq!(instance_at(&app, mesh).rate, 0.5);
+
+            // And back. No mesh held the blend variant meanwhile, so it was dropped and is
+            // rebuilt, like any VAT material nothing uses.
+            app.world_mut()
+                .get_mut::<VatAnimator>(root)
+                .unwrap()
+                .set_blending(true);
+            app.update();
+            app.update();
+            assert!(vat_material(&app, mesh).blending);
+            assert_eq!(instance_at(&app, mesh).rate, 0.5);
+        }
+
+        #[test]
+        fn test_blend_buffer_tracks_instance_buffer() {
+            let mut app = test_app();
+            let animator = animator(&mut app).with_blending();
+            let material = std_material(&mut app);
+            let meshes = [(); 3].map(|_| spawn_vat(&mut app, &animator, &material));
+            app.update();
+            app.update();
+            assert_eq!(
+                blend_buffer_of(&app, meshes[0]).len(),
+                buffer_of(&app, meshes[0]).len()
+            );
+            assert!(buffer_of(&app, meshes[0]).len() >= 3);
+
+            let other = add_clip(&mut app, 2);
+            let time = *app.world().resource::<Time>();
+            app.world_mut()
+                .get_mut::<VatAnimator>(meshes[1])
+                .unwrap()
+                .set_blend(other, 0.0, 0.25, &time);
+            app.update();
+            let blends = blend_buffer_of(&app, meshes[1]);
+            let blend = blends[tag_of(&app, meshes[1]) as usize];
+            assert_eq!((blend.weight_rate, blend.weight_offset), (0.0, 0.25));
+            assert_eq!(blend.layer.start_frame, 2);
+            assert_eq!(
+                blends[tag_of(&app, meshes[0]) as usize],
+                VatBlendData::default(),
+                "other instances are not blended"
+            );
+
+            // A despawned mesh leaves its blend slot idle too.
+            let tag = tag_of(&app, meshes[1]);
+            app.world_mut().despawn(meshes[1]);
+            app.update();
+            assert_eq!(
+                blend_buffer_of(&app, meshes[0])[tag as usize],
+                VatBlendData::default()
+            );
+        }
+
+        #[test]
+        fn test_crossfade_settles_in_app() {
+            let mut app = test_app();
+            app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                100,
+            )));
+            let animator = animator(&mut app).with_blending();
+            let material = std_material(&mut app);
+            let mesh = spawn_vat(&mut app, &animator, &material);
+            app.update();
+            app.update();
+
+            let next = add_clip(&mut app, 2);
+            let time = *app.world().resource::<Time>();
+            app.world_mut()
+                .get_mut::<VatAnimator>(mesh)
+                .unwrap()
+                .crossfade_to(next.clone(), 0.0, 0.25, &time);
+            app.update();
+            let tag = tag_of(&app, mesh) as usize;
+            assert!(blend_buffer_of(&app, mesh)[tag].weight_rate > 0.0, "fading");
+
+            for _ in 0..3 {
+                app.update();
+            }
+            let animator = app.world().get::<VatAnimator>(mesh).unwrap();
+            assert_eq!(animator.current_clip(), &next);
+            assert!(animator.blend_clip().is_none());
+            assert_eq!(instance_at(&app, mesh).start_frame, 2);
+            assert_eq!(blend_buffer_of(&app, mesh)[tag], VatBlendData::default());
+        }
     }
 }
