@@ -1,5 +1,6 @@
 use bevy::{
     ecs::{lifecycle::HookContext, world::DeferredWorld},
+    platform::sync::atomic::{AtomicU64, Ordering},
     prelude::*,
     render::render_resource::ShaderType,
 };
@@ -25,7 +26,19 @@ pub struct VatAnimatorOf(pub Entity);
 #[relationship_target(relationship = VatAnimatorOf)]
 pub struct VatAnimatedMeshes(Vec<Entity>);
 
-/// Triggered on the entity that owns a `VatAnimator` when a non-looping clip reaches its end.
+/// Triggered on the entity that owns a `VatAnimator` when playback of a non-looping clip reaches
+/// its end, or its start when the speed is negative.
+///
+/// It fires once per playback run. [`VatAnimator::play`], [`VatAnimator::seek`] and inserting
+/// the animator start a new run; pausing, resuming, changing the speed or writing the animator's
+/// fields do not, so a finished clip does not finish again, even when such a change lands on the
+/// frame playback reaches the end. The exception is reversing the direction after the end:
+/// playback heads back toward the start and fires once more when it gets there.
+///
+/// A run that starts at or past the end (for example after seeking there) does not fire, nor
+/// does a run replaced by `play` or `seek` before its finish was reported, so a finish handler
+/// never overrides an explicit `play`. Looping clips and paused or zero-speed animators never
+/// fire.
 ///
 /// It is triggered on the entity holding the animator, not on the meshes linked to it.
 #[derive(EntityEvent, Debug, Clone)]
@@ -57,6 +70,9 @@ pub struct VatAnimator {
     anchor_elapsed: f32,
     /// Elapsed app time in seconds that the anchor refers to; set when the component is added.
     anchor_time: Option<f64>,
+    /// Playback run id, renewed by `seek` (and so `play`) and on insert; `track_clip_finish`
+    /// reports one finish per run.
+    pub(crate) run: u64,
 }
 
 impl Default for VatAnimator {
@@ -69,20 +85,27 @@ impl Default for VatAnimator {
             is_playing: true,
             anchor_elapsed: 0.0,
             anchor_time: None,
+            run: 0,
         }
     }
 }
 
+/// A playback run id never handed out before, so a replacing animator cannot reuse its
+/// predecessor's.
+fn next_run() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Anchors a newly inserted animator at the current time, including one that replaces an existing
-/// animator. A clone of an anchored animator keeps that anchor.
+/// animator, and starts a new playback run. A clone of an anchored animator keeps that anchor.
 fn anchor_on_insert(mut world: DeferredWorld, context: HookContext) {
-    let Some(now) = world.get_resource::<Time>().map(Time::elapsed_secs_f64) else {
-        return;
-    };
-    if let Some(mut animator) = world.get_mut::<VatAnimator>(context.entity)
-        && animator.anchor_time.is_none()
-    {
-        animator.anchor_time = Some(now);
+    let now = world.get_resource::<Time>().map(Time::elapsed_secs_f64);
+    if let Some(mut animator) = world.get_mut::<VatAnimator>(context.entity) {
+        animator.run = next_run();
+        if animator.anchor_time.is_none() {
+            animator.anchor_time = now;
+        }
     }
 }
 
@@ -166,10 +189,12 @@ impl VatAnimator {
         self.speed = speed;
     }
 
-    /// Jumps to `seconds` into the clip.
+    /// Jumps to `seconds` into the clip. This starts a new playback run, so a non-looping clip
+    /// triggers [`VatClipFinished`] again when it reaches its end.
     pub fn seek(&mut self, seconds: f32, time: &Time) {
         self.anchor_elapsed = seconds;
         self.anchor_time = Some(time.elapsed_secs_f64());
+        self.run = next_run();
     }
 
     fn elapsed_at(&self, now: f64) -> f32 {
@@ -217,8 +242,12 @@ impl VatAnimator {
     }
 
     /// Elapsed app time in seconds at which a non-looping clip reaches its end
-    /// (or its start, when playing backwards). `None` if it never finishes, or if it is
-    /// already there, so changing an animator after its clip finished does not finish it again.
+    /// (or its start, when playing backwards). `None` if it never finishes, or if the anchor is
+    /// already there, as after seeking to the end.
+    ///
+    /// It is computed from the anchor alone, so it lies in the past once playback has passed the
+    /// end without the animator being re-anchored. [`VatClipFinished`] tracks playback runs on
+    /// top of it to fire once per run.
     pub fn finish_time(&self, clip: &VatAnimationClip) -> Option<f64> {
         if clip.looping || !self.is_playing || self.speed == 0.0 {
             return None;
@@ -228,6 +257,16 @@ impl VatAnimator {
         let target = if self.speed > 0.0 { duration } else { 0.0 };
         let remaining = (target - self.anchor_elapsed as f64) / self.speed as f64;
         (remaining > 0.0).then_some(anchor_time + remaining)
+    }
+
+    /// Whether the anchor is at or past the end of `clip` (its start unless `forward`): the
+    /// point where `finish_time` stops reporting a time.
+    pub(crate) fn anchored_at_end(&self, clip: &VatAnimationClip, forward: bool) -> bool {
+        match clip.duration() {
+            Some(duration) if forward => self.anchor_elapsed >= duration,
+            Some(_) => self.anchor_elapsed <= 0.0,
+            None => false,
+        }
     }
 }
 

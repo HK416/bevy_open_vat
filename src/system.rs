@@ -400,7 +400,15 @@ pub fn update_vat_aabbs(
     }
 }
 
-/// Triggers [`VatClipFinished`] when a playing non-looping clip reaches its end.
+/// Triggers [`VatClipFinished`] once per playback run when a non-looping clip reaches its end
+/// (its start when the speed is negative).
+///
+/// A run is the animator's run id (renewed by `play`, `seek` and insertion) plus the playback
+/// direction. A run first seen is armed from its anchor, so one that starts at or past the end
+/// never fires. A run seen before is checked against its anchor again, so a re-anchor (pause,
+/// resume, `set_speed`) on the frame playback crosses the end still reports the finish; a
+/// reported run stays finished however often the animator changes afterwards. A replaced run's
+/// pending finish is dropped.
 ///
 /// Finish times are only recomputed for animators that changed (or when clips load),
 /// so idle frames just check the pending deadlines.
@@ -413,17 +421,41 @@ pub fn track_clip_finish(
     mut removed: RemovedComponents<VatAnimator>,
     mut clip_events: MessageReader<AssetEvent<VatAnimationClip>>,
     mut pending: Local<EntityHashMap<(f64, Handle<VatAnimationClip>)>>,
+    // (run id, forward, finished) of the run each animator was last seen in.
+    mut runs: Local<EntityHashMap<(u64, bool, bool)>>,
 ) {
     for entity in removed.read() {
         pending.remove(&entity);
+        runs.remove(&entity);
     }
 
     let mut schedule = |(entity, animator): (Entity, &VatAnimator)| {
-        let clip = animator.current_clip();
-        match clips.get(clip).and_then(|c| animator.finish_time(c)) {
-            Some(at) => pending.insert(entity, (at, clip.clone())),
-            None => pending.remove(&entity),
+        pending.remove(&entity);
+        let handle = animator.current_clip();
+        let Some(clip) = clips.get(handle).filter(|clip| !clip.looping) else {
+            return;
         };
+        let (run, forward) = (animator.run, animator.speed() > 0.0);
+        let mut last = runs.get(&entity).copied();
+        // Re-anchored past the end before the deadline was checked, possibly turning around.
+        if let Some((last_run, last_forward, false)) = last
+            && last_run == run
+            && animator.anchored_at_end(clip, last_forward)
+        {
+            commands.trigger(VatClipFinished {
+                entity,
+                clip: handle.clone(),
+            });
+            last = Some((last_run, last_forward, true));
+        }
+        let finished = match last {
+            Some((r, f, finished)) if (r, f) == (run, forward) => finished,
+            _ => animator.anchored_at_end(clip, forward),
+        };
+        runs.insert(entity, (run, forward, finished));
+        if !finished && let Some(at) = animator.finish_time(clip) {
+            pending.insert(entity, (at, handle.clone()));
+        }
     };
     changed.iter().for_each(&mut schedule);
     let loaded: HashSet<_> = clip_events.read().filter_map(loaded_clip).collect();
@@ -442,6 +474,9 @@ pub fn track_clip_finish(
             entity,
             clip: clip.clone(),
         });
+        if let Some((.., finished)) = runs.get_mut(&entity) {
+            *finished = true;
+        }
         false
     });
 }
@@ -469,6 +504,8 @@ impl SlotPool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use bevy::time::TimeUpdateStrategy;
+    use core::time::Duration;
 
     /// A render-less app running the plugin's systems. `Shader` and `ShaderBuffer` assets are
     /// normally registered by the render plugins the plugin's `build` relies on.
@@ -922,5 +959,351 @@ pub(crate) mod tests {
             .expect("converted once the material is loaded");
         let materials = app.world().resource::<Assets<VatStandardMaterial>>();
         assert_eq!(materials.get(&vat.0).unwrap().base.base_color, red);
+    }
+
+    /// The clip of every `VatClipFinished`, in trigger order.
+    #[derive(Resource, Default)]
+    struct Finished(Vec<Handle<VatAnimationClip>>);
+
+    /// A test app whose clock starts at 0 s and advances 100 ms per update, recording every
+    /// `VatClipFinished`.
+    fn finish_app() -> App {
+        let mut app = test_app();
+        let step = Duration::from_millis(100);
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(step))
+            .init_resource::<Finished>()
+            .add_observer(|finished: On<VatClipFinished>, mut log: ResMut<Finished>| {
+                log.0.push(finished.clip.clone());
+            });
+        // The first update only starts the clock.
+        app.update();
+        app
+    }
+
+    /// A 1-second clip.
+    fn clip_asset(app: &mut App, looping: bool) -> Handle<VatAnimationClip> {
+        app.world_mut()
+            .resource_mut::<Assets<VatAnimationClip>>()
+            .add(VatAnimationClip {
+                start_frame: 0,
+                end_frame: 10,
+                frame_rate: 10.0,
+                looping,
+            })
+    }
+
+    fn spawn_playing(app: &mut App, clip: &Handle<VatAnimationClip>) -> Entity {
+        app.world_mut()
+            .spawn(VatAnimator::new(default(), default(), clip.clone()))
+            .id()
+    }
+
+    /// Runs `frames` updates of 100 ms each.
+    fn step(app: &mut App, frames: u32) {
+        for _ in 0..frames {
+            app.update();
+        }
+    }
+
+    fn finished(app: &App) -> &[Handle<VatAnimationClip>] {
+        &app.world().resource::<Finished>().0
+    }
+
+    /// Changes `entity`'s animator between frames, at the last frame's time.
+    fn edit(app: &mut App, entity: Entity, change: impl FnOnce(&mut VatAnimator, &Time)) {
+        let time = *app.world().resource::<Time>();
+        change(
+            &mut app.world_mut().get_mut::<VatAnimator>(entity).unwrap(),
+            &time,
+        );
+    }
+
+    /// Changes `entity`'s animator in `Update` on the frame at `ms`, before the tracker runs.
+    fn edit_at(
+        app: &mut App,
+        entity: Entity,
+        ms: u64,
+        change: impl Fn(&mut VatAnimator, &Time) + Send + Sync + 'static,
+    ) {
+        app.add_systems(
+            Update,
+            move |time: Res<Time>, mut animators: Query<&mut VatAnimator>| {
+                if time.elapsed() == Duration::from_millis(ms)
+                    && let Ok(mut animator) = animators.get_mut(entity)
+                {
+                    change(&mut animator, &time);
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn test_finish_survives_reanchoring_every_frame() {
+        let mut app = finish_app();
+        let clip = clip_asset(&mut app, false);
+        spawn_playing(&mut app, &clip);
+        app.add_systems(
+            Update,
+            |time: Res<Time>, mut animators: Query<&mut VatAnimator>| {
+                for mut animator in &mut animators {
+                    animator.set_speed(1.0, &time);
+                }
+            },
+        );
+
+        step(&mut app, 30);
+        assert_eq!(finished(&app), [clip]);
+    }
+
+    #[test]
+    fn test_finish_survives_pause_on_the_crossing_frame() {
+        let mut app = finish_app();
+        let clip = clip_asset(&mut app, false);
+        let entity = spawn_playing(&mut app, &clip);
+        edit_at(&mut app, entity, 1000, |animator, time| {
+            animator.pause(time)
+        });
+
+        step(&mut app, 10);
+        assert_eq!(finished(&app).len(), 1);
+        edit(&mut app, entity, VatAnimator::resume);
+        step(&mut app, 10);
+        assert_eq!(finished(&app), [clip]);
+    }
+
+    #[test]
+    fn test_touching_a_finished_animator_does_not_finish_again() {
+        let mut app = finish_app();
+        let clip = clip_asset(&mut app, false);
+        let entity = spawn_playing(&mut app, &clip);
+        step(&mut app, 12);
+        assert_eq!(finished(&app).len(), 1);
+
+        for _ in 0..5 {
+            app.world_mut()
+                .get_mut::<VatAnimator>(entity)
+                .unwrap()
+                .vat_texture = Handle::default();
+            app.update();
+        }
+        edit(&mut app, entity, VatAnimator::pause);
+        app.update();
+        edit(&mut app, entity, VatAnimator::resume);
+        app.update();
+        edit(&mut app, entity, |animator, time| {
+            animator.set_speed(2.0, time)
+        });
+        step(&mut app, 5);
+        assert_eq!(finished(&app), [clip]);
+    }
+
+    #[test]
+    fn test_seek_and_play_start_new_runs() {
+        let mut app = finish_app();
+        let first = clip_asset(&mut app, false);
+        let second = clip_asset(&mut app, false);
+        let entity = spawn_playing(&mut app, &first);
+        step(&mut app, 12);
+        assert_eq!(finished(&app).len(), 1);
+
+        // At 1.2 s, half a second before the end.
+        edit(&mut app, entity, |animator, time| animator.seek(0.5, time));
+        step(&mut app, 4);
+        assert_eq!(finished(&app).len(), 1, "not at the end yet");
+        step(&mut app, 2);
+        assert_eq!(finished(&app), [first.clone(), first.clone()]);
+
+        let next = second.clone();
+        edit(&mut app, entity, move |animator, time| {
+            animator.play(next, time)
+        });
+        step(&mut app, 12);
+        assert_eq!(finished(&app), [first.clone(), first, second]);
+    }
+
+    #[test]
+    fn test_play_on_the_crossing_frame_drops_the_old_finish() {
+        let mut app = finish_app();
+        let first = clip_asset(&mut app, false);
+        let second = clip_asset(&mut app, false);
+        let entity = spawn_playing(&mut app, &first);
+        let next = second.clone();
+        edit_at(&mut app, entity, 1000, move |animator, time| {
+            animator.play(next.clone(), time)
+        });
+
+        step(&mut app, 15);
+        assert!(
+            finished(&app).is_empty(),
+            "the replaced run must not finish"
+        );
+        step(&mut app, 10);
+        assert_eq!(
+            app.world()
+                .get::<VatAnimator>(entity)
+                .unwrap()
+                .current_clip(),
+            &second
+        );
+        assert_eq!(finished(&app), [second]);
+    }
+
+    #[test]
+    fn test_seek_on_the_crossing_frame_drops_the_old_finish() {
+        let mut app = finish_app();
+        let clip = clip_asset(&mut app, false);
+        let entity = spawn_playing(&mut app, &clip);
+        edit_at(&mut app, entity, 1000, |animator, time| {
+            animator.seek(0.0, time)
+        });
+
+        step(&mut app, 15);
+        assert!(
+            finished(&app).is_empty(),
+            "the replaced run must not finish"
+        );
+        step(&mut app, 10);
+        assert_eq!(finished(&app), [clip]);
+    }
+
+    #[test]
+    fn test_starting_at_the_end_does_not_finish() {
+        let mut app = finish_app();
+        let clip = clip_asset(&mut app, false);
+        for elapsed in [1.0, 5.0] {
+            app.world_mut()
+                .spawn(VatAnimator::new(default(), default(), clip.clone()).with_elapsed(elapsed));
+        }
+        let sought = spawn_playing(&mut app, &clip);
+        step(&mut app, 5);
+        edit(&mut app, sought, |animator, time| animator.seek(1.0, time));
+
+        step(&mut app, 20);
+        assert!(finished(&app).is_empty());
+    }
+
+    #[test]
+    fn test_reversing_after_the_end_finishes_at_the_start() {
+        let mut app = finish_app();
+        let clip = clip_asset(&mut app, false);
+        let entity = spawn_playing(&mut app, &clip);
+        step(&mut app, 12);
+        assert_eq!(finished(&app).len(), 1);
+
+        // Unclamped, playback is at 1.2 s, so it is back at the start at 2.4 s.
+        edit(&mut app, entity, |animator, time| {
+            animator.set_speed(-1.0, time)
+        });
+        step(&mut app, 10);
+        assert_eq!(finished(&app).len(), 1, "not at the start yet");
+        step(&mut app, 4);
+        assert_eq!(finished(&app), [clip.clone(), clip.clone()]);
+
+        edit(&mut app, entity, |animator, time| {
+            animator.set_speed(-2.0, time)
+        });
+        step(&mut app, 5);
+        assert_eq!(finished(&app), [clip.clone(), clip]);
+    }
+
+    #[test]
+    fn test_reversing_on_the_crossing_frame_finishes_at_both_ends() {
+        let mut app = finish_app();
+        let clip = clip_asset(&mut app, false);
+        let entity = spawn_playing(&mut app, &clip);
+        edit_at(&mut app, entity, 1000, |animator, time| {
+            animator.set_speed(-1.0, time)
+        });
+
+        step(&mut app, 11);
+        assert_eq!(finished(&app).len(), 1);
+        step(&mut app, 10);
+        assert_eq!(finished(&app), [clip.clone(), clip]);
+    }
+
+    #[test]
+    fn test_paused_still_and_looping_animators_never_finish() {
+        let mut app = finish_app();
+        let once = clip_asset(&mut app, false);
+        let looping = clip_asset(&mut app, true);
+        let new =
+            |clip: &Handle<VatAnimationClip>| VatAnimator::new(default(), default(), clip.clone());
+        app.world_mut().spawn(new(&once).paused());
+        app.world_mut().spawn(new(&once).with_speed(0.0));
+        app.world_mut().spawn(new(&looping));
+        app.world_mut().spawn(new(&looping).with_speed(-1.0));
+        // Re-anchor every frame without changing direction or play state.
+        app.add_systems(
+            Update,
+            |time: Res<Time>, mut animators: Query<&mut VatAnimator>| {
+                for mut animator in &mut animators {
+                    let speed = animator.speed();
+                    animator.set_speed(speed, &time);
+                }
+            },
+        );
+
+        step(&mut app, 50);
+        assert!(finished(&app).is_empty());
+    }
+
+    #[test]
+    fn test_clip_loaded_later_is_tracked() {
+        let mut app = finish_app();
+        let clip = app
+            .world_mut()
+            .resource_mut::<Assets<VatAnimationClip>>()
+            .reserve_handle();
+        spawn_playing(&mut app, &clip);
+        step(&mut app, 3);
+        app.world_mut()
+            .resource_mut::<Assets<VatAnimationClip>>()
+            .insert(
+                &clip,
+                VatAnimationClip {
+                    start_frame: 0,
+                    end_frame: 10,
+                    frame_rate: 10.0,
+                    looping: false,
+                },
+            )
+            .unwrap();
+
+        step(&mut app, 6);
+        assert!(finished(&app).is_empty(), "not at the end yet");
+        step(&mut app, 2);
+        assert_eq!(finished(&app), [clip]);
+    }
+
+    #[test]
+    fn test_removed_animator_does_not_finish() {
+        let mut app = finish_app();
+        let clip = clip_asset(&mut app, false);
+        let entity = spawn_playing(&mut app, &clip);
+        step(&mut app, 5);
+        app.world_mut().entity_mut(entity).remove::<VatAnimator>();
+
+        step(&mut app, 10);
+        assert!(finished(&app).is_empty());
+    }
+
+    #[test]
+    fn test_reinserted_animator_starts_a_new_run() {
+        let mut app = finish_app();
+        let clip = clip_asset(&mut app, false);
+        let entity = spawn_playing(&mut app, &clip);
+        step(&mut app, 12);
+        assert_eq!(finished(&app).len(), 1);
+
+        // At 1.2 s, so the new run ends at 2.2 s.
+        app.world_mut().entity_mut(entity).insert(VatAnimator::new(
+            default(),
+            default(),
+            clip.clone(),
+        ));
+        step(&mut app, 9);
+        assert_eq!(finished(&app).len(), 1, "not at the end yet");
+        step(&mut app, 2);
+        assert_eq!(finished(&app), [clip.clone(), clip]);
     }
 }

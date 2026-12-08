@@ -94,7 +94,9 @@ fn control(time: Res<Time>, mut animators: Query<&mut VatAnimator>) {
 
 Use `VatAnimator::new(..).with_speed(1.5).with_elapsed(0.3)` to configure an animator at spawn,
 for example to desynchronize a crowd. Clips with `"looping": false` hold their last frame and
-trigger a `VatClipFinished` event on the entity when they end.
+trigger a `VatClipFinished` event on the entity when they end. It fires once per run: `play` and
+`seek` start a new one, while pausing, resuming or changing the speed of a finished clip does not
+trigger it again, unless a negative speed plays it back to its start.
 
 ### Scenes and hierarchies
 
