@@ -378,13 +378,28 @@ pub(crate) fn update_slots<'a, M: SlotMaterial, F: QueryFilter>(
         let Some(len) = slots.by_material.get(&mat_id).map(|pool| pool.len as usize) else {
             continue;
         };
-        let Some(mut buffer) = materials
-            .get(mat_id)
-            .and_then(|mat| buffers.get_mut(mat.slot_buffer()))
-        else {
+        let Some(handle) = materials.get(mat_id).map(M::slot_buffer) else {
             continue;
         };
-        let have = buffer.cast_slice::<M::Slot>().map_or(0, <[_]>::len);
+        // Taking the buffer mutably makes Bevy upload it all again, so it is left alone when
+        // every write repeats what it holds and it does not have to grow. One difference is
+        // enough to write them all, in order: a freed slot can be written twice in a frame.
+        let stored = buffers
+            .get(handle)
+            .and_then(|buffer| buffer.cast_slice::<M::Slot>())
+            .unwrap_or_default();
+        let have = stored.len();
+        let repeats = entries.iter().all(|(slot, data)| {
+            stored
+                .get(*slot as usize)
+                .is_some_and(|old| bytemuck::bytes_of(old) == bytemuck::bytes_of(data))
+        });
+        if repeats && have >= len {
+            continue;
+        }
+        let Some(mut buffer) = buffers.get_mut(handle) else {
+            continue;
+        };
         if have < len {
             // Buffers only grow, by powers of two; they are not shrunk when a crowd thins out.
             let grow = len.next_power_of_two() - have;
@@ -962,6 +977,44 @@ pub(crate) mod tests {
             !app.world().resource::<Touched>().0,
             "idle frame must not write"
         );
+    }
+
+    #[test]
+    fn test_touching_an_animator_without_a_change_does_not_touch_buffers() {
+        #[derive(Resource, Default)]
+        struct Touched(bool);
+        let mut app = test_app();
+        app.init_resource::<Touched>().add_systems(
+            Last,
+            |buffers: Res<Assets<ShaderBuffer>>, mut touched: ResMut<Touched>| {
+                touched.0 = buffers.is_changed();
+            },
+        );
+        let animator = animator(&mut app);
+        let material = std_material(&mut app);
+        let entity = spawn_vat(&mut app, &animator, &material);
+        app.update();
+        app.update();
+        for _ in 0..3 {
+            app.world_mut()
+                .get_mut::<VatAnimator>(entity)
+                .unwrap()
+                .set_changed();
+            app.update();
+            assert!(
+                !app.world().resource::<Touched>().0,
+                "a slot that would not change must not be written"
+            );
+        }
+
+        let time = *app.world().resource::<Time>();
+        app.world_mut()
+            .get_mut::<VatAnimator>(entity)
+            .unwrap()
+            .set_speed(2.0, &time);
+        app.update();
+        assert!(app.world().resource::<Touched>().0, "a real change writes");
+        assert_eq!(instance_at(&app, entity).rate, 1.0);
     }
 
     #[test]

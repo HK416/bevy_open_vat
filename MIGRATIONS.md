@@ -1,5 +1,29 @@
 # Migration Guide
 
+## 0.20.0 → 0.20.1
+
+No code changes are required.
+
+### `VatSystems`
+
+The plugin's `PostUpdate` systems are now in the `VatSystems` set. Order a `PostUpdate` system
+that changes playback against the set, `.before(VatSystems)` to show the change the same frame or
+`.after(VatSystems)` for the next, rather than against `update_instance_data`: with the
+`blending` feature, the set also holds systems that run before `update_instance_data`.
+
+### Clip end event
+
+`VatClipFinished` fires once per playback run: `play`, `seek` and inserting the animator start a
+new one. Pausing, resuming or changing the speed of a finished clip no longer triggers it again,
+unless a negative speed plays it back to its start, and such a change on the frame the clip ends
+no longer loses it. It is triggered after the frame's GPU data is written, so a change made from
+its observer shows from the next frame.
+
+### Blending
+
+The optional `blending` feature adds `VatTransitions`, which crossfades between clips and mixes
+two clips at a fixed weight; see "Blending" in the README.
+
 ## 0.19 → 0.20
 
 Targets Bevy 0.20 (Rust 1.97.1 or newer). The `exr` feature, enabled by default, turns on Bevy's

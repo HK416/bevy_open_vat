@@ -168,7 +168,8 @@ fn start_running(
   rounded to its nearest baked frame, and only the two heaviest frames are kept.
 * **Loading:** A fade to a clip that is still loading holds the outgoing pose at full weight until
   the clip loads. Fading out a clip that is not loaded switches instantly.
-* **State:** `is_fading()` and `outgoing_weight(&time)` report the fade.
+* **State:** `is_fading()`, `outgoing_weight(&time)` and `outgoing_clip()` (the clip faded out,
+  while it plays on rather than as a frozen pose) report the fade.
 * **Limits:** A fade has one outgoing pose, and its weight always falls linearly.
 
 Only meshes that are fading or blending are drawn with a separate blend material, whose shader
@@ -185,6 +186,16 @@ mesh is missing until they are ready when its first fade or blend starts. Either
 the compilation: a frame or two once the graphics driver has cached the shaders, and noticeably
 longer the first time an application runs. Set it like any resource, for example with
 `app.insert_resource(VatPipelineCompilation::Async)`; it can be changed at any time.
+
+To compile them while loading instead, on any platform, blend the animator's own clip at weight 0
+for a frame or two while its meshes are in view, which puts them on the blend material, and stop
+it afterwards:
+
+```rust,ignore
+transitions.blend(&animator, animator.current_clip().clone(), 0.0, Duration::ZERO, &time);
+// Once loading is done:
+transitions.stop_blend(Duration::ZERO, &time);
+```
 
 #### Blending two clips at a fixed weight
 
@@ -241,9 +252,9 @@ fn set_effort(
   of its own, give the animator `blend_speed()` too.
 * **Loading:** A blended clip that is not loaded shows nothing, and its weight starts moving once
   both it and the animator's clip are loaded.
-* **State:** `blend_clip()`, `blend_weight(&time)`, `blend_speed()` and `blend_elapsed(&time)`
-  report the blend; `is_fading()` and `outgoing_weight(&time)` only report fades started by
-  `play`.
+* **State:** `blend_clip()`, `blend_weight(&time)`, `blend_target()` (the weight asked for),
+  `blend_speed()` and `blend_elapsed(&time)` report the blend; `is_fading()`,
+  `outgoing_weight(&time)` and `outgoing_clip()` only report fades started by `play`.
 * **Cost:** The meshes stay on the blend material for as long as the blend lasts, at weight 0
   too, so stop a blend that is no longer needed.
 

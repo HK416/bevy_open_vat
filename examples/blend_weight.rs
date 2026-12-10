@@ -20,12 +20,9 @@ fn main() {
         .run();
 }
 
-/// The blended clip and the weight asked for it, in tenths so that 0 is exact.
+/// The blended clip.
 #[derive(Resource)]
-struct Run {
-    clip: Handle<VatAnimationClip>,
-    tenths: i32,
-}
+struct Run(Handle<VatAnimationClip>);
 
 #[derive(Component)]
 struct Help;
@@ -47,10 +44,7 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>, time: Res<Time>
         animator,
         transitions,
     ));
-    commands.insert_resource(Run {
-        clip: run,
-        tenths: 3,
-    });
+    commands.insert_resource(Run(run));
 
     commands.spawn((
         Camera3d::default(),
@@ -78,28 +72,29 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>, time: Res<Time>
 fn control(
     keys: Res<ButtonInput<KeyCode>>,
     time: Res<Time>,
-    mut run: ResMut<Run>,
+    run: Res<Run>,
     fox: Single<(&VatAnimator, &mut VatTransitions)>,
 ) {
     let (animator, mut transitions) = fox.into_inner();
     if keys.just_pressed(KeyCode::Backspace) {
         transitions.stop_blend(RAMP, &time);
-        run.tenths = 0;
     }
+    // The weight asked for so far: 0 without a blend, or for one being stopped.
+    let target = transitions.blend_target().unwrap_or(0.0);
     let step = match (
         keys.just_pressed(KeyCode::ArrowUp),
         keys.just_pressed(KeyCode::ArrowDown),
     ) {
-        (true, false) => 1,
+        (true, false) => 0.1,
         // Lowers the blend in place; with none, or one being stopped, there is nothing to lower.
-        (false, true) if run.tenths > 0 => -1,
-        _ => 0,
+        (false, true) if target > 0.0 => -0.1,
+        _ => 0.0,
     };
-    if step != 0 {
-        run.tenths = (run.tenths + step).clamp(0, 10);
+    if step != 0.0 {
+        // In whole tenths, so that 0 is exact.
+        let weight = ((target + step) * 10.0).round().clamp(0.0, 10.0) / 10.0;
         // Moves the weight of the blend in place, or starts a new one.
-        let weight = run.tenths as f32 / 10.0;
-        transitions.blend(animator, run.clip.clone(), weight, RAMP, &time);
+        transitions.blend(animator, run.0.clone(), weight, RAMP, &time);
     }
     let speed = transitions.blend_speed().unwrap_or(1.0);
     let speed = match (

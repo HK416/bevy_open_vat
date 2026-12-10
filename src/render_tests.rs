@@ -26,7 +26,7 @@ use std::{
 
 use bevy::{
     anti_alias::taa::TemporalAntiAliasing,
-    app::PluginsState,
+    app::{PluginGroupBuilder, PluginsState},
     camera::{RenderTarget, visibility::RenderLayers},
     core_pipeline::prepass::NormalPrepass,
     log::{
@@ -99,7 +99,12 @@ struct Captures(Vec<Image>);
 /// Returns `None` (and prints a note) when no GPU adapter is available, so the tests skip
 /// instead of failing on a headless machine. Any other setup panic still propagates.
 fn try_headless_app() -> Option<App> {
-    match std::panic::catch_unwind(headless_app) {
+    try_headless_app_with(|plugins| plugins)
+}
+
+/// `try_headless_app` with `DefaultPlugins` changed by `customize`.
+fn try_headless_app_with(customize: fn(PluginGroupBuilder) -> PluginGroupBuilder) -> Option<App> {
+    match std::panic::catch_unwind(|| headless_app(customize)) {
         Ok(app) => Some(app),
         Err(payload) => {
             let message = payload
@@ -117,7 +122,7 @@ fn try_headless_app() -> Option<App> {
     }
 }
 
-fn headless_app() -> App {
+fn headless_app(customize: fn(PluginGroupBuilder) -> PluginGroupBuilder) -> App {
     ERRORS.lock().unwrap().clear();
     let mut app = App::new();
     let mut plugins = DefaultPlugins
@@ -131,6 +136,7 @@ fn headless_app() -> App {
             ..default()
         })
         .disable::<WinitPlugin>();
+    plugins = customize(plugins);
     // The global tracing subscriber can only be installed once per process; later apps reuse it.
     let mut first = false;
     LOGGER.call_once(|| first = true);
@@ -607,7 +613,12 @@ fn fox_animates_on_gpu_and_pauses() {
 #[cfg(feature = "blending")]
 mod blending {
     use super::*;
-    use crate::material::VatStandardMaterial;
+    use crate::{blend::is_blend_pipeline, material::VatStandardMaterial};
+    use bevy::render::{
+        RenderApp,
+        pipelined_rendering::PipelinedRenderingPlugin,
+        render_resource::{CachedPipelineState, PipelineCache, PipelineDescriptor},
+    };
 
     type WorldEdit = Box<dyn FnOnce(&mut World) + Send + Sync>;
 
@@ -948,6 +959,99 @@ mod blending {
             d.mean < 0.2,
             "frozen pose differs from the live fade: mean {:.3}/255 (see target/render_tests/fade_freeze_*.png)",
             d.mean
+        );
+    }
+
+    /// The blend material's pipelines in the render world's cache: how many, and how many of them
+    /// are compiled.
+    fn blend_pipelines(app: &App) -> (usize, usize) {
+        let cache = app.sub_app(RenderApp).world().resource::<PipelineCache>();
+        let blend: Vec<_> = cache
+            .pipelines()
+            .filter(|pipeline| match &pipeline.descriptor {
+                PipelineDescriptor::RenderPipelineDescriptor(descriptor) => {
+                    is_blend_pipeline(descriptor)
+                }
+                _ => false,
+            })
+            .collect();
+        let compiled = blend
+            .iter()
+            .filter(|pipeline| matches!(pipeline.state, CachedPipelineState::Ok(_)))
+            .count();
+        (blend.len(), compiled)
+    }
+
+    #[test]
+    fn a_blend_at_weight_zero_compiles_the_pipelines_of_the_first_fade() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // Rendering stays on this thread, so the render world's pipeline cache can be read.
+        let Some(mut app) =
+            try_headless_app_with(|plugins| plugins.disable::<PipelinedRenderingPlugin>())
+        else {
+            return;
+        };
+        app.init_resource::<WorldEdits>()
+            .add_systems(Update, apply_world_edits);
+        let world = app.world_mut();
+        // TAA adds the prepass pipelines with motion vectors and normals; the light, shadows.
+        spawn_camera(
+            world,
+            Vec3::new(0.0, 2.0, 4.0),
+            Vec3::ZERO,
+            true,
+            RenderLayers::default(),
+        );
+        spawn_light(world, RenderLayers::default());
+        let cube = cube(world, &[0.0, -0.6, -0.4, 0.4, 0.6]);
+        let walk = add_clip(world, 0, 2, 2.0, true);
+        let run = add_clip(world, 2, 4, 2.0, true);
+        let animator = VatAnimator::new(cube.remap.clone(), cube.texture.clone(), walk);
+        let vat = spawn_vat(world, &cube, animator, RenderLayers::default());
+        wait_for_vat_materials(&mut app, &[vat]);
+        run_frames(&mut app, 2);
+        assert_eq!(blend_pipelines(&app).0, 0, "nothing has blended yet");
+
+        // While loading: the animator's own clip at weight 0 puts the mesh on the blend material.
+        edit(&mut app, move |world| {
+            change(world, vat, |animator, transitions, time| {
+                let clip = animator.current_clip().clone();
+                transitions.blend(animator, clip, 0.0, Duration::ZERO, time);
+            });
+        });
+        for frame in 0.. {
+            let (total, compiled) = blend_pipelines(&app);
+            if total > 0 && compiled == total {
+                break;
+            }
+            assert!(frame < 20, "not compiled: {compiled} of {total}");
+            app.update();
+        }
+        run_frames(&mut app, 2);
+        let ready = blend_pipelines(&app);
+        assert_eq!(ready.0, ready.1, "every blend pipeline is compiled");
+
+        // Done loading; later, the mesh's first fade.
+        edit(&mut app, move |world| {
+            change(world, vat, |_, transitions, time| {
+                transitions.stop_blend(Duration::ZERO, time);
+            });
+        });
+        run_frames(&mut app, 2);
+        edit(&mut app, move |world| {
+            change(world, vat, |animator, transitions, time| {
+                transitions.play(animator, run, FRAME * 10, time);
+            });
+        });
+        let fading = app.world().get::<VatTransitions>(vat).unwrap().is_fading();
+        run_frames(&mut app, 3);
+
+        assert_no_errors();
+        assert!(fading);
+        assert_eq!(
+            blend_pipelines(&app),
+            ready,
+            "the first fade needed a pipeline the blend did not compile"
         );
     }
 

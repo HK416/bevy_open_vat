@@ -169,6 +169,7 @@ impl VatAnimator {
     /// Switches to `clip` and plays it from the start.
     ///
     /// To play a clip backwards from its end, set a negative speed and `seek` to its duration.
+    /// With the `blending` feature, `VatTransitions::play` switches clips with a crossfade instead.
     pub fn play(&mut self, clip: Handle<VatAnimationClip>, time: &Time) {
         self.current_clip = clip;
         self.is_playing = true;
