@@ -15,11 +15,14 @@ exclude = [
     "Cargo.lock",
 ]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
 default = ["exr"]
 # OpenVAT exports EXR textures. Disable if your VAT textures use another format.
 exr = ["bevy/exr"]
-# Crossfades between clips with `blend::VatTransitions`.
+# Crossfades and blends clips with `blend::VatTransitions`.
 blending = []
 
 [dependencies]
@@ -46,6 +49,10 @@ required-features = ["blending"]
 
 [[example]]
 name = "blend_crowd"
+required-features = ["blending"]
+
+[[example]]
+name = "blend_weight"
 required-features = ["blending"]
 
 [profile.dev.package."*"]

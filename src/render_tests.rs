@@ -14,7 +14,7 @@
 //! * With the `blending` feature, crossfades on a cube whose VAT frames each shift it along X by a
 //!   known amount: a paused mid-fade pose against a plain cube placed at the expected mix, a
 //!   frozen pose against the live fade it was frozen from, and a finished fade against a mesh
-//!   that never faded.
+//!   that never faded; and a held blend against a plain cube at the expected mix, over frames.
 //!
 //! A GPU adapter is required (Metal on macOS, Vulkan/lavapipe on Linux).
 
@@ -799,6 +799,84 @@ mod blending {
     }
 
     #[test]
+    fn held_blend_renders_the_mix_of_both_clips_and_stays() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut app) = try_blend_app() else {
+            return;
+        };
+        let world = app.world_mut();
+        let control_layer = RenderLayers::layer(1);
+        let vat_layer = RenderLayers::layer(2);
+        let (eye, look_at) = (Vec3::new(0.0, 2.0, 4.0), Vec3::ZERO);
+        // No TAA: its jitter would make two captures of a still pose differ.
+        let control_target = spawn_camera(world, eye, look_at, false, control_layer.clone());
+        let vat_target = spawn_camera(world, eye, look_at, false, vat_layer.clone());
+        spawn_light(world, control_layer.clone().with(2));
+
+        // `walk` holds frames 1 -> 2 half-way (X -0.5); `run` covers frames 3 -> 4 (X 0.4 -> 0.6).
+        let cube = cube(world, &[0.0, -0.6, -0.4, 0.4, 0.6]);
+        let walk = add_clip(world, 0, 2, 2.0, false);
+        let run = add_clip(world, 2, 4, 2.0, false);
+        // Speed 0 holds both clips still while the weight moves; the blended clip inherits it.
+        let animator = VatAnimator::new(cube.remap.clone(), cube.texture.clone(), walk)
+            .with_elapsed(0.5)
+            .with_speed(0.0);
+        let vat = spawn_vat(world, &cube, animator, vat_layer);
+        let control = world
+            .spawn((
+                Mesh3d(cube.mesh.clone()),
+                MeshMaterial3d(cube.material.clone()),
+                control_layer,
+            ))
+            .id();
+        wait_for_vat_materials(&mut app, &[vat]);
+        run_frames(&mut app, 2);
+
+        // `run` half-way (X 0.5) at 0.3, over a ramp that ends between two frames.
+        edit(&mut app, move |world| {
+            change(world, vat, |animator, transitions, time| {
+                transitions
+                    .blend(animator, run, 0.3, FRAME * 5 / 2, time)
+                    .seek(0.5, time);
+            });
+        });
+        let expected_x = -0.5 * 0.7 + 0.5 * 0.3;
+        let world = app.world_mut();
+        world.get_mut::<Transform>(control).unwrap().translation.x = expected_x;
+
+        run_frames(&mut app, SETTLE_FRAMES);
+        let weight = app
+            .world()
+            .get::<VatTransitions>(vat)
+            .unwrap()
+            .blend_weight(app.world().resource::<Time>());
+        assert_eq!(weight, 0.3);
+        let frames = capture_all(
+            &mut app,
+            &[
+                (&control_target, "blend_held_control"),
+                (&vat_target, "blend_held_vat"),
+            ],
+        );
+        run_frames(&mut app, 20);
+        let later = capture(&mut app, &vat_target, "blend_held_vat_later");
+
+        assert_no_errors();
+        let d = diff(&frames[0], &frames[1]);
+        assert!(
+            d.mean < 1.0 && d.bad_fraction < 0.002,
+            "held blend differs from a cube at X {expected_x}: mean {:.3}/255, {:.2}% pixels off (see target/render_tests/blend_held_*.png)",
+            d.mean,
+            d.bad_fraction * 100.0
+        );
+        let drift = diff(&frames[1], &later).mean;
+        assert!(
+            drift < 0.1,
+            "a held blend changed over 20 frames: mean {drift:.3}/255"
+        );
+    }
+
+    #[test]
     fn frozen_pose_renders_like_the_live_fade_it_froze() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut app) = try_blend_app() else {
@@ -870,6 +948,20 @@ mod blending {
             d.mean < 0.2,
             "frozen pose differs from the live fade: mean {:.3}/255 (see target/render_tests/fade_freeze_*.png)",
             d.mean
+        );
+    }
+
+    #[test]
+    fn plugin_systems_are_ordered_against_every_system_of_a_default_app() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut app) = try_blend_app() else {
+            return;
+        };
+        app.update();
+        let unordered = crate::blend::tests::unordered_conflicts(&app);
+        assert!(
+            unordered.is_empty(),
+            "systems conflicting with the plugin's are unordered: {unordered:#?}"
         );
     }
 

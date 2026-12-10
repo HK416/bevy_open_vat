@@ -3,7 +3,7 @@
 
 /// Asset types for VAT, including animations and remapping info.
 pub mod asset;
-/// Crossfades between VAT clips.
+/// Crossfades between VAT clips, and blends of two clips at a held weight.
 #[cfg(feature = "blending")]
 pub mod blend;
 /// Core data components and structs for VAT playback.
@@ -21,7 +21,7 @@ pub mod texture;
 pub mod prelude {
     pub use crate::asset::{OsRemap, RemapInfo, VatAnimationClip};
     #[cfg(feature = "blending")]
-    pub use crate::blend::{VatPipelineCompilation, VatTransitions};
+    pub use crate::blend::{VatBlendLayer, VatPipelineCompilation, VatTransitions};
     pub use crate::data::{VatAnimator, VatAnimatorOf, VatClipFinished};
     pub use crate::material::OpenVatExtension;
     pub use crate::plugin::{OpenVatPlugin, VatSystems};

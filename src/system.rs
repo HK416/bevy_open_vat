@@ -1473,4 +1473,20 @@ pub(crate) mod tests {
             }
         }
     }
+
+    /// Scenes, inspectors and remote tools find a reflected type's component only through this.
+    #[test]
+    fn the_animator_and_its_marker_are_reflected_as_components() {
+        let app = test_app();
+        let registry = app.world().resource::<AppTypeRegistry>().read();
+        for (name, id) in [
+            ("VatAnimator", TypeId::of::<VatAnimator>()),
+            ("VatMaterialReady", TypeId::of::<VatMaterialReady>()),
+        ] {
+            assert!(
+                registry.get_type_data::<ReflectComponent>(id).is_some(),
+                "{name}"
+            );
+        }
+    }
 }

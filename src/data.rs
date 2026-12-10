@@ -9,7 +9,8 @@ use crate::asset::{RemapInfo, VatAnimationClip};
 
 /// Internal marker component indicating the entity's material has been swapped
 /// and the shader buffer is ready.
-#[derive(Component)]
+#[derive(Component, Default, Reflect)]
+#[reflect(Component, Default)]
 pub struct VatMaterialReady;
 
 /// Links a mesh entity to the `VatAnimator` that drives it, on an ancestor such as the glTF
@@ -40,7 +41,9 @@ pub struct VatAnimatedMeshes(Vec<Entity>);
 /// never overrides an explicit `play`. Looping clips and paused or zero-speed animators never
 /// fire.
 ///
-/// It is triggered on the entity holding the animator, not on the meshes linked to it.
+/// It is triggered on the entity holding the animator, not on the meshes linked to it, after the
+/// frame's GPU data is written, so a change of playback made from its observer (a `play`, for
+/// example) shows from the next frame.
 #[derive(EntityEvent, Debug, Clone)]
 pub struct VatClipFinished {
     /// The entity whose clip finished.
@@ -56,6 +59,7 @@ pub struct VatClipFinished {
 /// advance the animation on its own. Use the methods below to change playback; they re-anchor
 /// at the current time so the animation continues smoothly from where it is.
 #[derive(Debug, Clone, Component, Reflect)]
+#[reflect(Component)]
 #[require(Transform, Visibility)]
 #[component(on_insert = anchor_on_insert)]
 pub struct VatAnimator {

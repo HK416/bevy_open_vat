@@ -28,14 +28,25 @@ use crate::{
     },
 };
 
-/// Crossfades between clips. Add it next to a [`VatAnimator`] (for a scene, on the root) and
-/// switch clips with [`play`](Self::play).
+/// Crossfades between clips, and mixes a second clip over the animator's at a held weight. Add it
+/// next to a [`VatAnimator`] (for a scene, on the root).
 ///
-/// While a fade runs, every mesh the animator drives shows the pose being faded out mixed over the
-/// animator's own pose, with a weight that falls linearly from 1 to 0. Pausing the animator pauses
-/// the whole fade. Switching clips with [`VatAnimator::play`] directly cuts the fade. Meshes that
-/// are not fading are drawn exactly as without this component.
+/// [`play`](Self::play) switches clips: every mesh the animator drives shows the pose being faded
+/// out mixed over the animator's own pose, with a weight that falls linearly from 1 to 0. Pausing
+/// the animator pauses the whole fade. Switching clips with [`VatAnimator::play`] directly cuts
+/// the fade.
+///
+/// [`blend`](Self::blend) mixes another clip over the animator's and holds its weight, for
+/// example walk at 70% and run at 30%. Calling it again with the same clip only moves the weight.
+/// The blend stays, at weight 0 too, until [`stop_blend`](Self::stop_blend), `play` (which fades
+/// out of the blended pose) or the removal of this component or the animator; switching clips
+/// with [`VatAnimator::play`] keeps it. A blended clip that is not loaded shows nothing until it
+/// is.
+///
+/// A mesh shows at most two poses, so a fade and a blend replace each other. Meshes of an animator
+/// with neither are drawn exactly as without this component.
 #[derive(Component, Default, Debug, Clone, Reflect)]
+#[reflect(Component, Default)]
 pub struct VatTransitions {
     fade: Option<Fade>,
 }
@@ -51,9 +62,12 @@ impl VatTransitions {
     ///
     /// The animator switches at once, so its clip, position and [`VatClipFinished`] refer to
     /// `clip` from this call on; the clip being faded out keeps playing as it did and never
-    /// finishes. Interrupting a fade starts the new one from the pose on screen, frozen.
+    /// finishes. Interrupting a fade starts the new one from the pose on screen, frozen. A blend
+    /// ends: the fade starts from the blended pose, frozen if it mixes two clips.
     ///
     /// Call it before [`VatSystems`], for example in `Update`, for the fade to show this frame.
+    /// Called from a [`VatClipFinished`] observer, it shows from the next frame: the event is
+    /// triggered after the frame's GPU data is written.
     ///
     /// [`VatClipFinished`]: crate::data::VatClipFinished
     pub fn play(
@@ -67,29 +81,48 @@ impl VatTransitions {
         // A fade cut by a direct switch earlier this frame is not synced yet.
         let previous = self.fade.take().filter(|fade| fade.leads_into(animator));
         if !transition_duration.is_zero() {
-            let source = match previous {
+            let mut source = match previous {
                 Some(mut fade) => {
                     // A pause or resume since the last sync must land before the pose is read.
                     fade.set_playing(animator.is_playing(), time);
-                    match fade.weight_at(now) {
-                        // Only the outgoing pose shows, so it goes on as it is.
-                        weight if weight >= 1.0 => fade.source,
-                        weight if weight > 0.0 => {
-                            fade.source.interrupted(animator.clone(), weight, now)
-                        }
-                        _ => Source::playing(animator.clone()),
+                    let weight = fade.weight_at(now);
+                    match (fade.kind, fade.source) {
+                        // Whether the blended clip is loaded decides the pose, and only
+                        // `sync_transitions` can tell. Its copy is paused with the animator, so
+                        // it fades out still if the animator was paused.
+                        (
+                            Kind::Blend { .. },
+                            Source::Playing {
+                                animator: blend, ..
+                            },
+                        ) => Source::Blended(BlendedPose {
+                            current: animator.clone(),
+                            blend,
+                            weight,
+                            at: now,
+                        }),
+                        (_, source) => source.under(animator.clone(), weight, now),
                     }
                 }
                 None => Source::playing(animator.clone()),
             };
+            // Whatever fades out of a paused animator stays still, as the animator was, also a
+            // pose carried over from a fade that still showed it alone.
+            if !animator.is_playing()
+                && let Source::Playing { playing, .. } = &mut source
+            {
+                *playing = false;
+            }
             self.fade = Some(Fade {
                 source,
                 weight: 1.0,
+                target: 0.0,
                 duration: transition_duration.as_secs_f64(),
                 anchor: now,
                 playing: animator.is_playing(),
                 loaded: true,
-                clip: clip.id(),
+                source_loaded: true,
+                kind: Kind::Transition { clip: clip.id() },
             });
         }
         animator.play(clip, time);
@@ -98,29 +131,212 @@ impl VatTransitions {
         }
     }
 
-    /// Whether a fade is running, including one waiting for its clip to load.
+    /// Whether a fade started by [`play`](Self::play) is running, including one waiting for its
+    /// clip to load. False for a blend, also while it is being stopped.
+    ///
+    /// Reflects the end of a fade once the plugin has seen it, in `PostUpdate`: one cut by
+    /// [`VatAnimator::play`], or whose weight just reached 0, is reported until then.
     pub fn is_fading(&self) -> bool {
-        self.fade.is_some()
+        self.fade.as_ref().is_some_and(|fade| !fade.is_blend())
     }
 
-    /// The weight of the pose being faded out at `time`: 1 when a fade starts, 0 without one.
+    /// The weight of the pose being faded out by [`play`](Self::play) at `time`: 1 when a fade
+    /// starts, 0 without one.
     ///
     /// Reflects pausing the animator and loading its clip once the plugin has seen them, in
     /// `PostUpdate`.
     pub fn outgoing_weight(&self, time: &Time) -> f32 {
         self.fade
             .as_ref()
+            .filter(|fade| !fade.is_blend())
             .map_or(0.0, |fade| fade.weight_at(time.elapsed_secs_f64()))
+    }
+
+    /// Mixes `clip` over the animator's clip, bringing its weight to `weight` over `duration`
+    /// (`Duration::ZERO`: at once), and holds it there. Returns the blended clip's playback.
+    ///
+    /// The blended clip plays from its start at the animator's speed, on its own: the animator is
+    /// not touched, and the blended clip never triggers [`VatClipFinished`]. If `clip` is blended
+    /// already, it keeps playing where it is and only its weight moves: to a new `weight` from its
+    /// value now, over `duration`. Asking again for the weight it already moves to, or rests at,
+    /// changes nothing (unless with `Duration::ZERO`, which gets there at once), so this can be
+    /// called every frame. A fade or a blend of another clip is cut.
+    ///
+    /// The weight moves linearly and stays at `weight`, at 0 too, until
+    /// [`stop_blend`](Self::stop_blend), [`play`](Self::play) (which fades out of the blended
+    /// pose) or the removal of this component or the animator. Switching the animator's clip with
+    /// [`VatAnimator::play`] keeps the blend. `weight` is clamped to `0..=1`; a non-finite one
+    /// counts as 0. A clip that is not loaded shows nothing, and the weight starts moving once
+    /// both clips are loaded.
+    ///
+    /// Call it before [`VatSystems`] for the blend to show this frame.
+    ///
+    /// [`VatClipFinished`]: crate::data::VatClipFinished
+    pub fn blend(
+        &mut self,
+        animator: &VatAnimator,
+        clip: Handle<VatAnimationClip>,
+        weight: f32,
+        duration: Duration,
+        time: &Time,
+    ) -> VatBlendLayer<'_> {
+        let now = time.elapsed_secs_f64();
+        // No caller float reaches the GPU unchecked.
+        let weight = if weight.is_finite() {
+            weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut fade = match self.fade.take() {
+            Some(mut fade) if fade.is_blend() && fade.outgoing_clip() == Some(&clip) => {
+                // A pause or resume since the last sync must land before the weight is read.
+                fade.set_playing(animator.is_playing(), time);
+                fade
+            }
+            _ => {
+                let mut blended = animator.clone();
+                blended.play(clip, time);
+                let mut fade = Fade {
+                    source: Source::playing(blended),
+                    weight: 0.0,
+                    target: 0.0,
+                    duration: 1.0,
+                    anchor: now,
+                    playing: true,
+                    loaded: true,
+                    source_loaded: true,
+                    kind: Kind::Blend { stopping: false },
+                };
+                // Frozen at its first frame while the animator is paused.
+                fade.set_playing(animator.is_playing(), time);
+                fade
+            }
+        };
+        fade.ramp_to(weight, duration, now);
+        fade.kind = Kind::Blend { stopping: false };
+        self.fade = Some(fade);
+        self.blend_layer_mut().expect("a blend plays its clip")
+    }
+
+    /// The blended clip's playback, from [`blend`](Self::blend) until the blend is dropped.
+    ///
+    /// Taking it marks the component changed, so read the blended clip's state with
+    /// [`blend_speed`](Self::blend_speed) and [`blend_elapsed`](Self::blend_elapsed) instead.
+    pub fn blend_layer_mut(&mut self) -> Option<VatBlendLayer<'_>> {
+        match &mut self.fade {
+            Some(Fade {
+                kind: Kind::Blend { .. },
+                source: Source::Playing { animator, .. },
+                ..
+            }) => Some(VatBlendLayer { animator }),
+            _ => None,
+        }
+    }
+
+    /// Fades the blended clip out over `duration` and drops the blend. `Duration::ZERO`, or a
+    /// blend that shows nothing (at weight 0, or its clip not loaded), drops it this frame.
+    ///
+    /// A blend already falling to 0, as after an earlier call, keeps its fall: calling it again
+    /// changes nothing unless with `Duration::ZERO`, so it can be called every frame.
+    /// [`blend`](Self::blend) holds a blend being stopped again. Without a blend it does nothing;
+    /// a fade started by [`play`](Self::play) is not affected.
+    ///
+    /// Call it before [`VatSystems`] for the change to show this frame.
+    pub fn stop_blend(&mut self, duration: Duration, time: &Time) {
+        let Some(mut fade) = self.fade.take_if(|fade| fade.is_blend()) else {
+            return;
+        };
+        if !duration.is_zero() {
+            fade.ramp_to(0.0, duration, time.elapsed_secs_f64());
+            fade.kind = Kind::Blend { stopping: true };
+            self.fade = Some(fade);
+        }
+    }
+
+    /// The blended clip, from [`blend`](Self::blend) until the blend is dropped.
+    pub fn blend_clip(&self) -> Option<&Handle<VatAnimationClip>> {
+        self.blended().map(VatAnimator::current_clip)
+    }
+
+    /// The weight of the blended clip at `time`; 0 without a blend, or while its clip is not
+    /// loaded.
+    ///
+    /// Reflects pausing the animator and loading the clips once the plugin has seen them, in
+    /// `PostUpdate`.
+    pub fn blend_weight(&self, time: &Time) -> f32 {
+        self.fade
+            .as_ref()
+            .filter(|fade| fade.is_blend())
+            .map_or(0.0, |fade| fade.shown_weight(time.elapsed_secs_f64()))
+    }
+
+    /// The blended clip's own speed multiplier, if there is a blend.
+    pub fn blend_speed(&self) -> Option<f32> {
+        self.blended().map(VatAnimator::speed)
+    }
+
+    /// The blended clip's playback position in seconds, if there is a blend. Not wrapped: a
+    /// looping clip keeps counting up.
+    ///
+    /// Reflects pausing the animator once the plugin has seen it, in `PostUpdate`.
+    pub fn blend_elapsed(&self, time: &Time) -> Option<f32> {
+        self.blended().map(|blended| blended.elapsed(time))
+    }
+
+    /// The copy of the animator that plays the blended clip.
+    fn blended(&self) -> Option<&VatAnimator> {
+        match &self.fade {
+            Some(Fade {
+                kind: Kind::Blend { .. },
+                source: Source::Playing { animator, .. },
+                ..
+            }) => Some(animator),
+            _ => None,
+        }
+    }
+
+    /// Whether the meshes show a second pose, of a fade or a blend.
+    fn has_second_pose(&self) -> bool {
+        self.fade.is_some()
     }
 }
 
-/// A fade from `source` to the animator's clip.
+/// The playback of a blended clip, separate from the animator's. Borrowed from
+/// [`VatTransitions`] by [`blend`](VatTransitions::blend) and
+/// [`blend_layer_mut`](VatTransitions::blend_layer_mut).
+///
+/// It has no pause of its own: pausing the animator pauses it too, and a speed of 0 holds it
+/// still. Changes show this frame when made before [`VatSystems`], also while the animator is
+/// paused.
+#[derive(Debug)]
+pub struct VatBlendLayer<'a> {
+    animator: &'a mut VatAnimator,
+}
+
+impl VatBlendLayer<'_> {
+    /// Sets the blended clip's own speed multiplier (1.0 is normal speed, negative plays
+    /// backwards) without moving it. Chainable.
+    pub fn set_speed(&mut self, speed: f32, time: &Time) -> &mut Self {
+        self.animator.set_speed(speed, time);
+        self
+    }
+
+    /// Jumps the blended clip to `seconds` into the clip. Chainable.
+    pub fn seek(&mut self, seconds: f32, time: &Time) -> &mut Self {
+        self.animator.seek(seconds, time);
+        self
+    }
+}
+
+/// A second pose, `source`, mixed over the animator's: a fade started by `play` or a blend.
 #[derive(Debug, Clone, Reflect)]
 struct Fade {
     source: Source,
     /// Weight of `source` at `anchor`.
     weight: f32,
-    /// Seconds the weight takes to fall from 1 to 0.
+    /// The weight moves linearly toward this one and stops there.
+    target: f32,
+    /// Seconds the weight takes to move by 1.
     duration: f64,
     /// App time in seconds that `weight`, and a playing source's anchor, refer to.
     anchor: f64,
@@ -128,38 +344,99 @@ struct Fade {
     playing: bool,
     /// Whether the animator's clip was loaded when last checked.
     loaded: bool,
-    /// The clip the fade leads into; the animator switching to another one cuts the fade.
-    clip: AssetId<VatAnimationClip>,
+    /// Whether the clip a playing source plays was loaded when last checked.
+    source_loaded: bool,
+    kind: Kind,
+}
+
+/// What a second pose is for, which decides when it ends.
+#[derive(Debug, Clone, Copy, Reflect)]
+enum Kind {
+    /// Started by `play`, leading into `clip`: the animator switching to another one cuts it,
+    /// and it ends at weight 0.
+    Transition { clip: AssetId<VatAnimationClip> },
+    /// Started by `blend`: kept whatever the animator plays, and held at its target until
+    /// `stopping`, when it ends at weight 0.
+    Blend { stopping: bool },
 }
 
 impl Fade {
-    /// Whether `animator` still plays the clip the fade leads into; switching it directly cuts
-    /// the fade.
-    fn leads_into(&self, animator: &VatAnimator) -> bool {
-        animator.current_clip().id() == self.clip
+    fn is_blend(&self) -> bool {
+        matches!(self.kind, Kind::Blend { .. })
     }
 
-    /// The weight only falls while the animator plays a loaded clip.
+    /// Whether the fade is still in place for `animator`: switching a fade's clip directly cuts
+    /// it, while a blend belongs to the animator whatever it plays.
+    fn leads_into(&self, animator: &VatAnimator) -> bool {
+        match self.kind {
+            Kind::Transition { clip } => animator.current_clip().id() == clip,
+            Kind::Blend { .. } => true,
+        }
+    }
+
+    /// The weight only moves while the animator plays and both poses' clips are loaded.
     fn running(&self) -> bool {
-        self.playing && self.loaded
+        self.playing && self.loaded && self.source_loaded
+    }
+
+    fn moving(&self) -> bool {
+        self.running() && self.weight != self.target
     }
 
     fn weight_at(&self, now: f64) -> f32 {
-        if !self.running() {
+        if !self.moving() {
             return self.weight;
         }
-        (self.weight as f64 - (now - self.anchor) / self.duration).clamp(0.0, 1.0) as f32
+        // Never backwards, for a `now` from before the anchor.
+        let moved = ((now - self.anchor) / self.duration).max(0.0);
+        let (weight, target) = (self.weight as f64, self.target as f64);
+        if target < weight {
+            (weight - moved).max(target) as f32
+        } else {
+            (weight + moved).min(target) as f32
+        }
     }
 
-    /// App time at which the weight reaches 0, if it is falling.
+    /// The weight shown: a source whose clip is not loaded shows nothing.
+    fn shown_weight(&self, now: f64) -> f32 {
+        if self.source_loaded {
+            self.weight_at(now)
+        } else {
+            0.0
+        }
+    }
+
+    /// App time at which the weight reaches its target, if it is moving.
     fn end_time(&self) -> Option<f64> {
-        self.running()
-            .then_some(self.anchor + self.weight as f64 * self.duration)
+        self.moving()
+            .then(|| self.anchor + (self.weight as f64 - self.target as f64).abs() * self.duration)
     }
 
     fn rebase(&mut self, now: f64) {
-        self.weight = self.weight_at(now);
+        // Exactly the target once reached, whatever the rounding.
+        self.weight = if self.end_time().is_some_and(|end| end <= now) {
+            self.target
+        } else {
+            self.weight_at(now)
+        };
         self.anchor = now;
+    }
+
+    /// Moves the weight linearly from its value at `now` to `target` over `duration`. Asking again
+    /// for the target it already moves to keeps the ramp, so it can be asked every frame and still
+    /// arrive on time; `Duration::ZERO` always gets there at once.
+    fn ramp_to(&mut self, target: f32, duration: Duration, now: f64) {
+        if target == self.target && !duration.is_zero() {
+            return;
+        }
+        self.rebase(now);
+        let distance = (self.weight as f64 - target as f64).abs();
+        if duration.is_zero() || distance == 0.0 {
+            self.weight = target;
+        } else {
+            self.duration = duration.as_secs_f64() / distance;
+        }
+        self.target = target;
     }
 
     /// Follows the animator pausing or resuming: the source and the weight stop with it.
@@ -191,21 +468,21 @@ impl Fade {
         }
     }
 
-    fn set_loaded(&mut self, loaded: bool, now: f64) -> bool {
-        if loaded == self.loaded {
+    fn set_loaded(&mut self, loaded: bool, source_loaded: bool, now: f64) -> bool {
+        if (loaded, source_loaded) == (self.loaded, self.source_loaded) {
             return false;
         }
         self.rebase(now);
-        self.loaded = loaded;
+        (self.loaded, self.source_loaded) = (loaded, source_loaded);
         true
     }
 }
 
-/// The pose being faded out.
+/// The second pose: the one being faded out, or the blended clip.
 #[derive(Debug, Clone, Reflect)]
 enum Source {
-    /// A copy of the animator from just before the switch, playing on. `playing` is its own play
-    /// state, which applies while the fading animator plays.
+    /// A copy of the animator from just before the switch, or playing the blended clip, playing
+    /// on. `playing` is its own play state, which applies while the animator plays.
     Playing {
         animator: VatAnimator,
         playing: bool,
@@ -213,11 +490,36 @@ enum Source {
     /// Two absolute frames of the VAT texture and the weight of the second.
     Frozen { frames: [u32; 2], mix: f32 },
     /// The pose on screen when `play` interrupted a fade, frozen by `sync_transitions` once clip
-    /// data is at hand: animators each sampled at an app time, and frames, with their weights.
+    /// data is at hand: animators each sampled at an app time, frames, and blended poses, with
+    /// their weights.
     Pending {
         animators: Vec<(VatAnimator, f64, f32)>,
         frames: Vec<(u32, f32)>,
+        blended: Vec<(BlendedPose, f32)>,
     },
+    /// The pose on screen when `play` ended a blend, resolved by `sync_transitions`.
+    Blended(BlendedPose),
+}
+
+/// The pose on screen when `play` ended a blend at app time `at`: `blend` at `weight` over
+/// `current`, or `current` alone if the blended clip is not loaded, which only a system can tell.
+#[derive(Debug, Clone, Reflect)]
+struct BlendedPose {
+    current: VatAnimator,
+    blend: VatAnimator,
+    weight: f32,
+    at: f64,
+}
+
+impl BlendedPose {
+    /// The weight `blend` shows: none while its clip is not loaded.
+    fn shown_weight(&self, clips: &Assets<VatAnimationClip>) -> f32 {
+        if clips.contains(self.blend.current_clip()) {
+            self.weight
+        } else {
+            0.0
+        }
+    }
 }
 
 impl Source {
@@ -228,10 +530,21 @@ impl Source {
         }
     }
 
+    /// The pose on screen with `self` at `weight` over `current`, as the source of a new fade.
+    fn under(self, current: VatAnimator, weight: f32, now: f64) -> Self {
+        match weight {
+            // Only `self` shows, so it goes on as it is.
+            weight if weight >= 1.0 => self,
+            weight if weight > 0.0 => self.interrupted(current, weight, now),
+            _ => Self::playing(current),
+        }
+    }
+
     /// The pose of a fade from `self` to `current` with `self` at `weight`, to be frozen.
     fn interrupted(self, current: VatAnimator, weight: f32, now: f64) -> Self {
         let mut animators = vec![(current, now, 1.0 - weight)];
         let mut frames = Vec::new();
+        let mut blended = Vec::new();
         match self {
             Self::Playing { animator, .. } => animators.push((animator, now, weight)),
             Self::Frozen {
@@ -243,32 +556,50 @@ impl Source {
             Self::Pending {
                 animators: inner,
                 frames: inner_frames,
+                blended: inner_blended,
             } => {
                 animators.extend(inner.into_iter().map(|(a, at, w)| (a, at, w * weight)));
                 frames.extend(inner_frames.into_iter().map(|(f, w)| (f, w * weight)));
+                blended.extend(inner_blended.into_iter().map(|(p, w)| (p, w * weight)));
             }
+            // Its share depends on whether the blended clip is loaded, which `freeze` can tell.
+            Self::Blended(pose) => blended.push((pose, weight)),
         }
-        Self::Pending { animators, frames }
+        Self::Pending {
+            animators,
+            frames,
+            blended,
+        }
     }
 }
 
-/// Freezes a pending pose: each animator is reduced to its nearest frame at its instant, then the
-/// two heaviest frames are kept. `None` if no clip data is available.
+/// Freezes a pending pose: each animator, including those of a blended pose as it showed, is
+/// reduced to its nearest frame at its instant, then the two heaviest frames are kept. `None` if
+/// no clip data is available.
 fn freeze(
     animators: &[(VatAnimator, f64, f32)],
     frames: &[(u32, f32)],
+    blended: &[(BlendedPose, f32)],
     clips: &Assets<VatAnimationClip>,
     time: &Time,
 ) -> Option<Source> {
     let now = time.elapsed_secs_f64();
     let wrap_base = now - time.elapsed_secs_wrapped_f64();
     let mut weighted = frames.to_vec();
-    for (animator, at, weight) in animators {
+    let blended = blended.iter().flat_map(|(pose, share)| {
+        let weight = pose.shown_weight(clips);
+        [
+            (&pose.current, pose.at, share * (1.0 - weight)),
+            (&pose.blend, pose.at, share * weight),
+        ]
+    });
+    let animators = animators.iter().map(|(a, at, w)| (a, *at, *w));
+    for (animator, at, weight) in animators.chain(blended) {
         let Some(clip) = clips.get(animator.current_clip()) else {
             continue;
         };
         // Exactly this frame's `globals.time` when `at` is now.
-        let t = if *at == now {
+        let t = if at == now {
             time.elapsed_secs_wrapped()
         } else {
             (at - wrap_base) as f32
@@ -276,7 +607,7 @@ fn freeze(
         // The data the GPU got, so the frame kept is the one shown.
         let data = finite(animator.instance_data(clip, wrap_base));
         let (curr, next, blend) = sample_frames(&data, t);
-        weighted.push((if blend < 0.5 { curr } else { next }, *weight));
+        weighted.push((if blend < 0.5 { curr } else { next }, weight));
     }
     two_heaviest(weighted)
 }
@@ -370,7 +701,16 @@ fn blend_slot(
         return slot;
     };
     match fade.source {
-        Source::Playing { ref animator, .. } => slot.outgoing = layer(animator),
+        Source::Playing { ref animator, .. } => {
+            match clips
+                .get(animator.current_clip())
+                .filter(|_| fade.source_loaded)
+            {
+                Some(clip) => slot.outgoing = finite(animator.instance_data(clip, wrap_base)),
+                // A clip that is not loaded shows nothing.
+                None => return slot,
+            }
+        }
         Source::Frozen {
             frames: [a, b],
             mix,
@@ -379,14 +719,16 @@ fn blend_slot(
             slot.frozen_mix = mix;
             slot.frozen = 1;
         }
-        // Frozen before slots are written; shows the current pose until then.
-        Source::Pending { .. } => return slot,
+        // Resolved before slots are written; shows the current pose until then.
+        Source::Pending { .. } | Source::Blended(_) => return slot,
     }
-    if fade.running() {
-        // weight = W - (t + wrap_base - anchor) / duration, for shader time t.
-        slot.weight_rate = (-1.0 / fade.duration) as f32;
+    if fade.moving() {
+        // weight = W + sign * (t + wrap_base - anchor) / duration, for shader time t. The shader
+        // only stops it at 0 and 1, so `sync_transitions` pins it at its target in time.
+        let sign = if fade.target > fade.weight { 1.0 } else { -1.0 };
+        slot.weight_rate = (sign / fade.duration) as f32;
         slot.weight_offset =
-            (fade.weight as f64 + (fade.anchor - wrap_base) / fade.duration) as f32;
+            (fade.weight as f64 - sign * (fade.anchor - wrap_base) / fade.duration) as f32;
     } else {
         slot.weight_offset = fade.weight;
     }
@@ -466,16 +808,17 @@ impl SlotMaterial for VatBlendMaterial {
     }
 }
 
-/// Every entity with a fade, and the app time its weight reaches 0 if it is falling.
+/// Every entity whose second pose's weight is moving, and the app time it reaches its target. A
+/// weight at rest is left out, so a held blend costs nothing per frame.
 #[derive(Resource, Default)]
-struct ActiveFades(EntityHashMap<Option<f64>>);
+struct ActiveFades(EntityHashMap<f64>);
 
 /// The plain material a fading mesh returns to. A copy of the mesh needs it too.
 #[derive(Component, Clone)]
 struct FadingFrom(Handle<VatStandardMaterial>);
 
-/// Meshes that got a VAT material or a link since the last swap, which may have to join or leave
-/// a fade.
+/// Meshes that got a VAT material, a link or an animator since the last swap, which may have to
+/// join or leave a fade.
 #[derive(Resource, Default)]
 struct SwapCandidates(Vec<Entity>);
 
@@ -485,20 +828,28 @@ fn queue_swap_candidate(
             MeshMaterial3d<VatStandardMaterial>,
             MeshMaterial3d<VatBlendMaterial>,
             VatAnimatorOf,
+            VatAnimator,
         )>,
     >,
+    animated: Query<&VatAnimatedMeshes>,
     mut candidates: ResMut<SwapCandidates>,
 ) {
     candidates.0.push(insert.entity);
+    // An animator that comes in now drives the meshes still linked to its entity.
+    let linked = animated
+        .get(insert.entity)
+        .into_iter()
+        .flat_map(VatAnimatedMeshes::iter);
+    candidates.0.extend(linked);
 }
 
-/// Ends the fade of an animator as it is removed, so an animator inserted before the removal is
-/// seen in `PostUpdate` does not inherit it, while a fade started on that one survives.
+/// Ends the fade or blend of an animator as it is removed or replaced, so a new animator does not
+/// inherit it, while one started on the new animator before `PostUpdate` survives.
 fn end_fade_with_animator(
-    remove: On<Remove<VatAnimator>>,
+    discard: On<Discard<VatAnimator>>,
     mut transitions: Query<&mut VatTransitions>,
 ) {
-    if let Ok(mut transitions) = transitions.get_mut(remove.entity)
+    if let Ok(mut transitions) = transitions.get_mut(discard.entity)
         && transitions.fade.is_some()
     {
         transitions.fade = None;
@@ -507,28 +858,30 @@ fn end_fade_with_animator(
 
 /// What to do while the pipelines of the blend material compile.
 ///
-/// A mesh is drawn with a second material while it fades (see [`VatTransitions`]). The first time
-/// a given mesh and material combination fades, the render pipelines of that material have to be
-/// compiled, and Bevy does not draw a mesh whose pipeline is still compiling.
+/// A mesh is drawn with a second material while it fades or blends (see [`VatTransitions`]). The
+/// first time a given mesh and material combination fades or blends, the render pipelines of that
+/// material have to be compiled, and Bevy does not draw a mesh whose pipeline is still compiling.
 ///
 /// The compilation takes a frame or two once the graphics driver has cached the shaders, and
 /// noticeably longer the first time an application runs.
 ///
 /// This only concerns the blend material's pipelines: plain VAT meshes and everything else compile
-/// as Bevy does by default, so an app that never fades sees no difference. It has no effect on
-/// macOS and the web, where Bevy always compiles pipelines synchronously.
+/// as Bevy does by default, so an app that never fades or blends sees no difference. It has no
+/// effect on macOS and the web, where Bevy always compiles pipelines synchronously.
 ///
 /// It can be changed at any time, for example `Blocking` while loading and `Async` during
 /// gameplay.
 #[derive(Resource, ExtractResource, Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
+#[reflect(Resource, Default)]
 #[extract_app(RenderApp)]
 pub enum VatPipelineCompilation {
-    /// Wait for them, so a mesh is never missing when its first fade starts. Costs one stall, as
-    /// long as the compilation, the first time a mesh and material combination fades. (default)
+    /// Wait for them, so a mesh is never missing when its first fade or blend starts. Costs one
+    /// stall, as long as the compilation, the first time a mesh and material combination fades or
+    /// blends. (default)
     #[default]
     Blocking,
     /// Bevy's default: never stall, but a mesh is missing until its pipelines are ready when its
-    /// first fade starts.
+    /// first fade or blend starts.
     Async,
 }
 
@@ -593,7 +946,8 @@ pub(crate) fn build(app: &mut App) {
         .add_systems(
             PostUpdate,
             (
-                (sync_transitions, swap_materials, ApplyDeferred)
+                // Bevy's automatic sync point applies the swap before the slots are written.
+                (sync_transitions, swap_materials)
                     .chain()
                     .before(update_instance_data),
                 update_blend_slots
@@ -604,12 +958,13 @@ pub(crate) fn build(app: &mut App) {
         );
 }
 
-/// Brings every fade up to date with its animator: a clip switched with [`VatAnimator::play`] cuts
-/// it, pausing stops it, the weight only falls once the clip is loaded, an interrupted pose is
-/// frozen, and a fade whose weight reached 0, or whose outgoing clip is gone, ends.
+/// Brings every fade and blend up to date with its animator: a clip switched with
+/// [`VatAnimator::play`] cuts a fade, pausing stops either, the weight only moves once the clips
+/// are loaded and stops at its target, an interrupted pose is frozen, and a fade whose weight
+/// reached 0, or whose outgoing clip is gone, ends, as does a blend stopped down to 0.
 ///
 /// Like `track_clip_finish`, it only looks at animators or transitions that changed, at every fade
-/// when a clip loads or is removed, and otherwise at the deadlines of falling weights.
+/// and blend when a clip loads or is removed, and otherwise at the deadlines of moving weights.
 fn sync_transitions(
     time: Res<Time>,
     clips: Res<Assets<VatAnimationClip>>,
@@ -619,7 +974,7 @@ fn sync_transitions(
             (Entity, &VatAnimator, &mut VatTransitions),
             Or<(Changed<VatAnimator>, Changed<VatTransitions>)>,
         >,
-        Query<(&VatAnimator, &mut VatTransitions)>,
+        Query<(Entity, &VatAnimator, &mut VatTransitions)>,
     )>,
     mut removed_animators: RemovedComponents<VatAnimator>,
     mut removed_transitions: RemovedComponents<VatTransitions>,
@@ -644,8 +999,8 @@ fn sync_transitions(
         ) {
             transitions.set_changed();
         }
-        match &transitions.fade {
-            Some(fade) => active.insert(entity, fade.end_time()),
+        match transitions.fade.as_ref().and_then(Fade::end_time) {
+            Some(end) => active.insert(entity, end),
             None => active.remove(&entity),
         };
     };
@@ -653,22 +1008,30 @@ fn sync_transitions(
         sync(active, entity, animator, transitions);
     }
 
-    // A clip that loads can start a waiting weight; one that is removed ends a fade out of it.
+    // A clip that loads can start a waiting weight; one that is removed ends a fade out of it or
+    // hides a blend of it.
     let clips_changed = clip_events
         .read()
         .filter(|event| loaded_clip(event).is_some() || matches!(event, AssetEvent::Removed { .. }))
         .count()
         > 0;
+    let mut all = fades.p1();
+    if clips_changed {
+        for (entity, animator, transitions) in &mut all {
+            if transitions.has_second_pose() {
+                sync(active, entity, animator, transitions);
+            }
+        }
+    }
     let now = time.elapsed_secs_f64();
     let due: Vec<Entity> = active
         .iter()
-        .filter(|(_, end)| clips_changed || end.is_some_and(|end| end <= now))
+        .filter(|(_, end)| **end <= now)
         .map(|(entity, _)| *entity)
         .collect();
-    let mut all = fades.p1();
     for entity in due {
         match all.get_mut(entity) {
-            Ok((animator, transitions)) => sync(active, entity, animator, transitions),
+            Ok((entity, animator, transitions)) => sync(active, entity, animator, transitions),
             Err(_) => {
                 active.remove(&entity);
             }
@@ -687,21 +1050,47 @@ fn sync_fade(
         return false;
     };
     let now = time.elapsed_secs_f64();
-    let mut changed = current.set_playing(animator.is_playing(), time);
-    changed |= current.set_loaded(clips.contains(animator.current_clip()), now);
-    if let Source::Pending { animators, frames } = &current.source {
-        if let Some(frozen) = freeze(animators, frames, clips, time) {
+    let mut changed = false;
+    // First, while its animators still are as `play` left them.
+    if let Source::Blended(pose) = &current.source {
+        current.source = Source::playing(pose.blend.clone()).under(
+            pose.current.clone(),
+            pose.shown_weight(clips),
+            pose.at,
+        );
+        changed = true;
+    }
+    changed |= current.set_playing(animator.is_playing(), time);
+    let source_loaded = current
+        .outgoing_clip()
+        .is_none_or(|clip| clips.contains(clip));
+    changed |= current.set_loaded(clips.contains(animator.current_clip()), source_loaded, now);
+    if let Source::Pending {
+        animators,
+        frames,
+        blended,
+    } = &current.source
+    {
+        if let Some(frozen) = freeze(animators, frames, blended, clips, time) {
             current.source = frozen;
         }
         changed = true;
     }
+    // The GPU only stops a moving weight at 0 and 1, so it is pinned on reaching its target.
+    if current.end_time().is_some_and(|end| end <= now) {
+        current.rebase(now);
+        changed = true;
+    }
     let keep = current.leads_into(animator)
-        && current.weight_at(now) > 0.0
-        && match &current.source {
-            Source::Playing { .. } => current.outgoing_clip().is_some_and(|c| clips.contains(c)),
-            Source::Frozen { .. } => true,
-            // Nothing to freeze: no clip data at all.
-            Source::Pending { .. } => false,
+        && match current.kind {
+            Kind::Transition { .. } => {
+                current.weight_at(now) > 0.0
+                    && current.source_loaded
+                    // Nothing to freeze: no clip data at all.
+                    && !matches!(current.source, Source::Pending { .. })
+            }
+            // A blend stays while its clip is not loaded, unless it is being stopped.
+            Kind::Blend { stopping } => !stopping || current.shown_weight(now) > 0.0,
         };
     if !keep {
         *fade = None;
@@ -710,8 +1099,8 @@ fn sync_fade(
     changed
 }
 
-/// Puts each mesh on the blend material exactly while the animator driving it has a fade, and
-/// back on its plain material otherwise, in the frame that changes it.
+/// Puts each mesh on the blend material exactly while the animator driving it has a fade or a
+/// blend, and back on its plain material otherwise, in the frame that changes it.
 ///
 /// Looks only at meshes of animators whose transitions changed or went away, meshes that lost
 /// their link, and meshes that got a VAT material or a link (see `queue_swap_candidate`), such
@@ -784,7 +1173,7 @@ fn swap_materials(
         };
         let fading = source
             .and_then(|source| transitions.get(source).ok())
-            .is_some_and(VatTransitions::is_fading);
+            .is_some_and(VatTransitions::has_second_pose);
         let (from, recovered) = match (from, blend) {
             (Some(from), _) => (Some(from.0.clone()), false),
             // A copy can come without `FadingFrom`: find the plain material of its blend material.
@@ -909,7 +1298,7 @@ fn update_blend_slots(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         data::VatClipFinished,
@@ -1945,27 +2334,33 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fade_systems_are_ordered_against_every_system_sharing_their_data() {
-        let app = app();
+    /// The systems of `PostUpdate` that conflict with one of the plugin's and are not ordered
+    /// against it, once the schedule has run.
+    pub(crate) fn unordered_conflicts(app: &App) -> Vec<String> {
         let schedule = app.world().resource::<Schedules>().get(PostUpdate).unwrap();
         // System names need Bevy's `debug` feature, so the plugin's systems are known by type.
-        let ours = vat_system_types(&app);
-        let types: HashMap<_, _> = schedule
-            .systems()
-            .unwrap()
-            .map(|(key, system)| (key, system.system_type()))
-            .collect();
-        let unordered = schedule
+        let ours = vat_system_types(app);
+        let systems: HashMap<_, _> = schedule.systems().unwrap().collect();
+        schedule
             .graph()
             .conflicting_systems()
             .0
             .iter()
-            .filter(|(a, b, _)| [a, b].iter().any(|key| ours.contains(&types[*key])))
-            .count();
-        assert_eq!(
-            unordered, 0,
-            "systems conflicting with the plugin's are unordered"
+            .filter(|(a, b, _)| {
+                [a, b]
+                    .iter()
+                    .any(|key| ours.contains(&systems[*key].system_type()))
+            })
+            .map(|(a, b, _)| format!("{} / {}", systems[a].name(), systems[b].name()))
+            .collect()
+    }
+
+    #[test]
+    fn fade_systems_are_ordered_against_every_system_sharing_their_data() {
+        let unordered = unordered_conflicts(&app());
+        assert!(
+            unordered.is_empty(),
+            "systems conflicting with the plugin's are unordered: {unordered:#?}"
         );
     }
 
@@ -1978,7 +2373,6 @@ mod tests {
             track_clip_finish.system_type_id(),
             sync_transitions.system_type_id(),
             swap_materials.system_type_id(),
-            ApplyDeferred.system_type_id(),
             update_blend_slots.system_type_id(),
         ];
         in_set.sort_unstable();
@@ -2222,6 +2616,29 @@ mod tests {
         ] {
             assert!(registry.contains(id), "{name} is not registered");
         }
+        // Inspectors, scenes and remote tools find them as a component and a resource.
+        let transitions = TypeId::of::<VatTransitions>();
+        let compilation = TypeId::of::<VatPipelineCompilation>();
+        assert!(
+            registry
+                .get_type_data::<ReflectComponent>(transitions)
+                .is_some()
+        );
+        assert!(
+            registry
+                .get_type_data::<ReflectDefault>(transitions)
+                .is_some()
+        );
+        assert!(
+            registry
+                .get_type_data::<ReflectResource>(compilation)
+                .is_some()
+        );
+        assert!(
+            registry
+                .get_type_data::<ReflectDefault>(compilation)
+                .is_some()
+        );
     }
 
     #[test]
@@ -2570,27 +2987,33 @@ mod tests {
                 }
             }
         }
+        // Exactly the moving weights are tracked, each with its deadline.
         let active = &world.resource::<ActiveFades>().0;
-        let fading = |entity| {
-            world.get::<VatAnimator>(entity).is_some()
-                && world
-                    .get::<VatTransitions>(entity)
-                    .is_some_and(VatTransitions::is_fading)
+        let deadline = |entity| {
+            world.get::<VatAnimator>(entity)?;
+            world
+                .get::<VatTransitions>(entity)?
+                .fade
+                .as_ref()?
+                .end_time()
         };
-        if let Some(entity) = active.keys().find(|entity| !fading(**entity)) {
-            return Err(format!("{entity} is tracked without a fade"));
+        if let Some((entity, end)) = active.iter().find(|(e, end)| deadline(**e) != Some(**end)) {
+            return Err(format!(
+                "{entity} is tracked until {end} without that deadline"
+            ));
         }
         if let Some(entity) = animators
             .into_iter()
-            .find(|entity| fading(*entity) && !active.contains_key(entity))
+            .find(|entity| deadline(*entity).is_some() && !active.contains_key(entity))
         {
-            return Err(format!("{entity} fades untracked"));
+            return Err(format!("{entity} moves untracked"));
         }
         Ok(())
     }
 
-    /// Runs `steps` steps of random edits, each followed by one to three checked frames.
-    fn random_scenario(seed: u64, steps: usize) -> Result<(), String> {
+    /// Runs `steps` steps of random edits, each followed by one to three checked frames. With
+    /// `blends`, the edits include blends, stops and changes to the blended clip.
+    fn random_scenario(seed: u64, steps: usize, blends: bool) -> Result<(), String> {
         let mut rng = Rng(seed);
         let mut app = app();
         if seed.is_multiple_of(2) {
@@ -2636,7 +3059,7 @@ mod tests {
                 let root = roots[rng.below(roots.len())];
                 let clip = clips[rng.below(clips.len())].clone();
                 let duration = ms([0, 125, 250, 500, 1000][rng.below(5)]);
-                let edit: Option<Edit> = match rng.below(16) {
+                let edit: Option<Edit> = match rng.below(if blends { 19 } else { 16 }) {
                     // Fades, and so interruptions, are the most frequent.
                     0..=5 => Some(Box::new(move |mut animator, mut transitions, time| {
                         transitions.play(&mut animator, clip, duration, time)
@@ -2697,6 +3120,20 @@ mod tests {
                         }
                         None
                     }
+                    16 => {
+                        let weight = [0.0, 0.3, 0.7, 1.0][rng.below(4)];
+                        Some(Box::new(move |animator, mut transitions, time| {
+                            transitions.blend(&animator, clip, weight, duration, time);
+                        }))
+                    }
+                    17 => Some(Box::new(move |_, mut transitions, time| {
+                        transitions.stop_blend(duration, time)
+                    })),
+                    18 => Some(Box::new(|_, mut transitions, time| {
+                        if let Some(mut layer) = transitions.blend_layer_mut() {
+                            layer.set_speed(-0.5, time).seek(0.2, time);
+                        }
+                    })),
                     _ => {
                         if !meshes.is_empty() {
                             let mesh = meshes[rng.below(meshes.len())];
@@ -2725,7 +3162,16 @@ mod tests {
     #[test]
     fn random_scenarios_keep_materials_slots_and_tracking_consistent() {
         for seed in 1..=24 {
-            if let Err(error) = random_scenario(seed * 7919 + 13, 50) {
+            if let Err(error) = random_scenario(seed * 7919 + 13, 50, false) {
+                panic!("{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn random_scenarios_with_blends_keep_materials_slots_and_tracking_consistent() {
+        for seed in 1..=24 {
+            if let Err(error) = random_scenario(seed * 6007 + 29, 50, true) {
                 panic!("{error}");
             }
         }
@@ -2926,5 +3372,1418 @@ mod tests {
             size_of::<VatBlendInstance>() as u64
         );
         assert_eq!(size_of::<VatBlendInstance>(), 64);
+    }
+
+    // ---------- blends ----------
+
+    /// Runs a frame that blends `clip` over `entity`'s clip.
+    fn blend_to(
+        app: &mut App,
+        entity: Entity,
+        clip: &Handle<VatAnimationClip>,
+        weight: f32,
+        duration: Duration,
+    ) {
+        let clip = clip.clone();
+        frame_with(app, entity, move |animator, mut transitions, time| {
+            transitions.blend(&animator, clip, weight, duration, time);
+        });
+    }
+
+    /// Runs a frame that stops `entity`'s blend.
+    fn stop_blend_of(app: &mut App, entity: Entity, duration: Duration) {
+        frame_with(app, entity, move |_, mut transitions, time| {
+            transitions.stop_blend(duration, time)
+        });
+    }
+
+    fn blend_weight_of(app: &App, entity: Entity) -> f32 {
+        transitions_of(app, entity).blend_weight(&now(app))
+    }
+
+    fn missing_clip(app: &App) -> Handle<VatAnimationClip> {
+        app.world()
+            .resource::<Assets<VatAnimationClip>>()
+            .reserve_handle()
+    }
+
+    /// Loads `handle` as a looping clip of 8 frames after `start`, at 8 fps.
+    fn load(app: &mut App, handle: &Handle<VatAnimationClip>, start: u32) {
+        app.world_mut()
+            .resource_mut::<Assets<VatAnimationClip>>()
+            .insert(
+                handle,
+                VatAnimationClip {
+                    start_frame: start,
+                    end_frame: start + 8,
+                    frame_rate: 8.0,
+                    looping: true,
+                },
+            )
+            .unwrap();
+    }
+
+    /// The frame `freeze` keeps for `data` at shader time `t`.
+    fn nearest_frame(data: &VatInstanceData, t: f32) -> u32 {
+        let (curr, next, mix) = sample_frames(data, t);
+        if mix < 0.5 { curr } else { next }
+    }
+
+    #[test]
+    fn a_blend_plays_its_clip_from_the_start_over_the_untouched_animator() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let once = clip(&mut app, 8, 4, false); // 0.5 s, 1 s at the animator's speed
+        let animator = animator(&mut app, &walk).with_speed(0.5);
+        let entity = spawn(&mut app, animator);
+        let before = animator_of(&app, entity).clone();
+
+        blend_to(&mut app, entity, &once, 0.5, ms(500));
+        let time = now(&app);
+        let transitions = transitions_of(&app, entity);
+        assert_eq!(transitions.blend_clip(), Some(&once));
+        assert_eq!(transitions.blend_speed(), Some(0.5), "the animator's speed");
+        assert_eq!(transitions.blend_elapsed(&time), Some(0.0));
+        assert!(!transitions.is_fading());
+        assert_eq!(transitions.outgoing_weight(&time), 0.0);
+        let animator = animator_of(&app, entity);
+        assert_eq!(animator.current_clip(), &walk);
+        assert_eq!(animator.elapsed(&time), before.elapsed(&time));
+        let slot = blend_slot_of(&app, entity);
+        assert_eq!(slot.current, expected_instance(&app, animator));
+        assert_eq!(slot.outgoing.start_frame, 8);
+        assert!(
+            progress(&app, &slot.outgoing).abs() < 1e-6,
+            "from its start"
+        );
+        assert_eq!(weight_now(&app, entity), 0.0);
+
+        // Up by 0.125 a frame, then held.
+        for expected in [0.125, 0.25, 0.375, 0.5, 0.5, 0.5] {
+            app.update();
+            assert_eq!(blend_weight_of(&app, entity), expected);
+            assert!((weight_now(&app, entity) - expected).abs() < 1e-6);
+        }
+        run(&mut app, 4);
+        assert!(transitions_of(&app, entity).blend_elapsed(&now(&app)) > Some(0.5));
+        assert!(
+            app.world().resource::<Finished>().0.is_empty(),
+            "the blended one-shot ended without an event"
+        );
+    }
+
+    #[test]
+    fn a_blend_cuts_a_fade_or_a_blend_of_another_clip() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let jump = clip(&mut app, 16, 8, true);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+        fade_to(&mut app, entity, &run_clip, ms(1000));
+        app.update();
+
+        for (clip, weight, start) in [(&jump, 0.5, 16), (&walk, 0.25, 0)] {
+            blend_to(&mut app, entity, clip, weight, Duration::ZERO);
+            let transitions = transitions_of(&app, entity);
+            assert!(!transitions.is_fading());
+            assert_eq!(transitions.blend_clip(), Some(clip));
+            assert_eq!(animator_of(&app, entity).current_clip(), &run_clip);
+            let slot = blend_slot_of(&app, entity);
+            assert_eq!((slot.frozen, slot.outgoing.start_frame), (0, start));
+            assert!(
+                same_cycle(progress(&app, &slot.outgoing), 0.0),
+                "from its start"
+            );
+            assert_eq!(weight_now(&app, entity), weight);
+            run(&mut app, 2);
+        }
+    }
+
+    #[test]
+    fn blending_the_same_clip_again_moves_only_its_weight() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+        blend_to(&mut app, entity, &run_clip, 0.5, ms(500));
+        let start = now(&app).elapsed_secs();
+        // Where the blended clip is: it plays on from `start`, at speed 1 over 1 s.
+        let plays_on = |app: &App| {
+            let slot = blend_slot_of(app, entity);
+            same_cycle(
+                progress(app, &slot.outgoing),
+                now(app).elapsed_secs() - start,
+            )
+        };
+        run(&mut app, 2);
+        assert_eq!(blend_weight_of(&app, entity), 0.25);
+
+        // Rising: from 0.375 to 1 over 0.625 s.
+        blend_to(&mut app, entity, &run_clip, 1.0, ms(625));
+        assert_eq!(blend_weight_of(&app, entity), 0.375);
+        assert!(plays_on(&app));
+        run(&mut app, 2);
+        assert_eq!(blend_weight_of(&app, entity), 0.625);
+
+        // Being stopped: from 0.75 to 0 over 1 s, then held again.
+        stop_blend_of(&mut app, entity, ms(1000));
+        assert_eq!(blend_weight_of(&app, entity), 0.75);
+        app.update();
+        assert!((blend_weight_of(&app, entity) - 0.65625).abs() < 1e-6);
+        blend_to(&mut app, entity, &run_clip, 0.75, Duration::ZERO);
+        assert!(plays_on(&app));
+        run(&mut app, 10);
+        assert_eq!(blend_weight_of(&app, entity), 0.75);
+        assert_eq!(transitions_of(&app, entity).blend_clip(), Some(&run_clip));
+        assert!(plays_on(&app));
+    }
+
+    #[test]
+    fn a_held_blend_stays_at_weight_zero_and_its_clip_plays_on() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+        blend_to(&mut app, entity, &run_clip, 0.5, Duration::ZERO);
+        let start = now(&app).elapsed_secs();
+
+        blend_to(&mut app, entity, &run_clip, 0.0, ms(250));
+        run(&mut app, 8);
+        assert_eq!(transitions_of(&app, entity).blend_clip(), Some(&run_clip));
+        assert_eq!(blend_weight_of(&app, entity), 0.0);
+        assert_eq!(weight_now(&app, entity), 0.0, "still on the blend material");
+        assert_eq!(active_fades(&app), 0);
+
+        blend_to(&mut app, entity, &run_clip, 0.5, Duration::ZERO);
+        let slot = blend_slot_of(&app, entity);
+        assert!(
+            same_cycle(
+                progress(&app, &slot.outgoing),
+                now(&app).elapsed_secs() - start
+            ),
+            "continued, not restarted"
+        );
+        assert_eq!(weight_now(&app, entity), 0.5);
+    }
+
+    #[test]
+    fn blend_weights_are_clamped_and_never_pass_their_target() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+        let cases = [
+            (f32::NAN, 0.0),
+            (f32::INFINITY, 0.0),
+            (f32::NEG_INFINITY, 0.0),
+            (2.0, 1.0),
+            (-0.5, 0.0),
+            (0.25, 0.25),
+        ];
+        for (weight, expected) in cases {
+            blend_to(&mut app, entity, &run_clip, weight, Duration::ZERO);
+            assert_eq!(blend_weight_of(&app, entity), expected, "{weight}");
+            let slot = blend_slot_of(&app, entity);
+            assert_eq!((slot.weight_rate, slot.weight_offset), (0.0, expected));
+        }
+
+        // The slot's weight at the shader time of every frame across the end of the ramp.
+        for (from, to) in [(0.0, 0.7), (0.7, 0.2)] {
+            blend_to(&mut app, entity, &run_clip, from, Duration::ZERO);
+            blend_to(&mut app, entity, &run_clip, to, ms(300));
+            assert_eq!(active_fades(&app), 1);
+            let mut reached = false;
+            for frame in 0..5 {
+                let shown = weight_now(&app, entity);
+                let beyond = if to > from { shown - to } else { to - shown };
+                assert!(beyond <= 1e-6, "{from} -> {to}, frame {frame}: {shown}");
+                assert!((shown - blend_weight_of(&app, entity)).abs() <= 1e-6);
+                reached |= shown == to;
+                app.update();
+            }
+            assert!(reached, "{from} -> {to}");
+            assert_eq!(active_fades(&app), 0);
+        }
+
+        // A ramp to the weight it is at has nothing to wait for.
+        blend_to(&mut app, entity, &run_clip, 0.2, ms(500));
+        assert_eq!(active_fades(&app), 0);
+        assert_eq!(blend_weight_of(&app, entity), 0.2);
+    }
+
+    #[test]
+    fn stopping_a_blend_fades_it_out_then_drops_it() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+        blend_to(&mut app, entity, &run_clip, 0.5, Duration::ZERO);
+        app.update();
+
+        stop_blend_of(&mut app, entity, ms(250));
+        let transitions = transitions_of(&app, entity);
+        assert_eq!(transitions.blend_clip(), Some(&run_clip));
+        assert!(!transitions.is_fading());
+        assert_eq!(blend_weight_of(&app, entity), 0.5);
+        app.update();
+        assert_eq!(weight_now(&app, entity), 0.25);
+        app.update();
+        assert_eq!(transitions_of(&app, entity).blend_clip(), None);
+        assert_eq!(
+            plain_slot_of(&app, entity),
+            expected_instance(&app, animator_of(&app, entity))
+        );
+        assert_eq!(active_fades(&app), 0);
+
+        blend_to(&mut app, entity, &run_clip, 0.5, Duration::ZERO);
+        stop_blend_of(&mut app, entity, Duration::ZERO);
+        assert_eq!(transitions_of(&app, entity).blend_clip(), None);
+        assert_eq!(
+            plain_slot_of(&app, entity),
+            expected_instance(&app, animator_of(&app, entity))
+        );
+
+        // A fade is not a blend.
+        fade_to(&mut app, entity, &walk, ms(1000));
+        stop_blend_of(&mut app, entity, Duration::ZERO);
+        assert!(transitions_of(&app, entity).is_fading());
+        assert_eq!(weight_now(&app, entity), 0.875);
+    }
+
+    #[test]
+    fn a_blended_clip_that_is_not_loaded_shows_nothing_until_it_loads() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let late = missing_clip(&app);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+        blend_to(&mut app, entity, &late, 0.5, ms(250));
+        for _ in 0..3 {
+            assert_eq!(transitions_of(&app, entity).blend_clip(), Some(&late));
+            assert_eq!(blend_weight_of(&app, entity), 0.0);
+            let slot = blend_slot_of(&app, entity);
+            assert_eq!((slot.weight_rate, slot.weight_offset), (0.0, 0.0));
+            assert_eq!(slot.outgoing, VatInstanceData::default());
+            app.update();
+        }
+
+        load(&mut app, &late, 8);
+        let mut frames = 0;
+        while blend_weight_of(&app, entity) == 0.0 {
+            assert!(frames < 3, "the weight never started to rise");
+            frames += 1;
+            app.update();
+        }
+        // Started rising one frame ago, by 0.25 a frame.
+        assert_eq!(blend_weight_of(&app, entity), 0.25);
+        assert!((weight_now(&app, entity) - 0.25).abs() < 1e-6);
+        assert_eq!(blend_slot_of(&app, entity).outgoing.start_frame, 8);
+        app.update();
+        assert_eq!(weight_now(&app, entity), 0.5);
+    }
+
+    #[test]
+    fn play_during_a_blend_fades_out_the_pose_on_screen_and_ends_the_blend() {
+        for weight in [0.5, 1.0, 0.0] {
+            let mut app = app();
+            let walk = clip(&mut app, 0, 8, true);
+            let run_clip = clip(&mut app, 8, 8, true);
+            let jump = clip(&mut app, 16, 8, true);
+            let animator = animator(&mut app, &walk).with_speed(0.85);
+            let entity = spawn(&mut app, animator);
+            blend_to(&mut app, entity, &run_clip, weight, Duration::ZERO);
+            app.update();
+            let live = blend_slot_of(&app, entity);
+            let before = animator_of(&app, entity).clone();
+
+            fade_to(&mut app, entity, &jump, ms(1000));
+            let (time, slot) = (now(&app), blend_slot_of(&app, entity));
+            let t = time.elapsed_secs_wrapped();
+            let transitions = transitions_of(&app, entity);
+            assert!(transitions.is_fading(), "{weight}");
+            assert_eq!(transitions.blend_clip(), None);
+            assert_eq!(weight_now(&app, entity), 1.0);
+            assert_eq!(slot.current.start_frame, 16);
+            if weight == 0.5 {
+                assert_eq!(slot.frozen, 1);
+                // Exact up to half a frame per clip.
+                assert!((pose(&slot, t) - pose(&live, t)).abs() <= 0.5 + 1e-3);
+            } else if weight == 1.0 {
+                assert_eq!(slot.frozen, 0);
+                assert_eq!(slot.outgoing.start_frame, 8, "the blended clip goes on");
+                assert_eq!(slot.outgoing.rate, live.outgoing.rate);
+                assert!(same_cycle(
+                    progress(&app, &slot.outgoing),
+                    progress(&app, &live.outgoing)
+                ));
+            } else {
+                assert_eq!(slot.frozen, 0);
+                assert_eq!(slot.outgoing.start_frame, 0, "the animator's clip goes on");
+                assert!(same_cycle(
+                    progress(&app, &slot.outgoing),
+                    before.elapsed(&time)
+                ));
+            }
+        }
+
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+        blend_to(&mut app, entity, &run_clip, 0.5, Duration::ZERO);
+        fade_to(&mut app, entity, &run_clip, Duration::ZERO);
+        let transitions = transitions_of(&app, entity);
+        assert!(!transitions.is_fading() && transitions.blend_clip().is_none());
+        assert_eq!(
+            plain_slot_of(&app, entity),
+            expected_instance(&app, animator_of(&app, entity))
+        );
+    }
+
+    #[test]
+    fn play_right_after_blending_a_clip_that_is_not_loaded_fades_from_the_animator_pose() {
+        for (weight, later) in [(0.5, false), (1.0, false), (0.5, true), (1.0, true)] {
+            let mut app = app();
+            let walk = clip(&mut app, 0, 8, true);
+            let run_clip = clip(&mut app, 8, 8, true);
+            let missing = missing_clip(&app);
+            let animator = animator(&mut app, &walk);
+            let entity = spawn(&mut app, animator);
+            if later {
+                blend_to(&mut app, entity, &missing, weight, Duration::ZERO);
+            }
+            let before = animator_of(&app, entity).clone();
+
+            frame_with(
+                &mut app,
+                entity,
+                move |mut animator, mut transitions, time| {
+                    if !later {
+                        transitions.blend(&animator, missing, weight, Duration::ZERO, time);
+                    }
+                    transitions.play(&mut animator, run_clip, ms(1000), time);
+                },
+            );
+            let case = format!("weight {weight}, later {later}");
+            let slot = blend_slot_of(&app, entity);
+            assert_eq!(slot.frozen, 0, "{case}: not a still pose");
+            assert_eq!(slot.outgoing.start_frame, 0, "{case}: walk fades out");
+            assert!(slot.outgoing.rate > 0.0, "{case}: walk plays on");
+            assert!(same_cycle(
+                progress(&app, &slot.outgoing),
+                before.elapsed(&now(&app))
+            ));
+            assert_eq!(slot.current.start_frame, 8);
+            assert_eq!(weight_now(&app, entity), 1.0, "{case}");
+            app.update();
+            assert_eq!(weight_now(&app, entity), 0.875, "{case}");
+        }
+    }
+
+    #[test]
+    fn play_after_a_direct_switch_in_the_same_frame_starts_from_the_new_clip_and_the_blend() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let jump = clip(&mut app, 16, 8, true);
+        let idle = clip(&mut app, 24, 8, true);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+        blend_to(&mut app, entity, &run_clip, 0.5, Duration::ZERO);
+        app.update();
+        let live = blend_slot_of(&app, entity);
+
+        frame_with(
+            &mut app,
+            entity,
+            move |mut animator, mut transitions, time| {
+                animator.play(jump, time);
+                transitions.play(&mut animator, idle, ms(1000), time);
+            },
+        );
+        let t = now(&app).elapsed_secs_wrapped();
+        let slot = blend_slot_of(&app, entity);
+        assert_eq!(slot.current.start_frame, 24);
+        assert_eq!(weight_now(&app, entity), 1.0);
+        assert_eq!(slot.frozen, 1);
+        // Jump at its start, whose first pose is stored at its end, and run where it is.
+        let frames = [slot.frozen_frame_a, slot.frozen_frame_b];
+        assert!(frames.contains(&24), "{frames:?}");
+        assert!(
+            frames.contains(&nearest_frame(&live.outgoing, t)),
+            "{frames:?}"
+        );
+        assert_eq!(slot.frozen_mix, 0.5);
+    }
+
+    #[test]
+    fn switching_the_animator_clip_directly_keeps_the_blend() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let jump = clip(&mut app, 16, 8, true);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+        blend_to(&mut app, entity, &run_clip, 0.5, Duration::ZERO);
+        let start = now(&app).elapsed_secs();
+        app.update();
+
+        type Change = fn(Mut<VatAnimator>, &Time);
+        let next = jump.clone();
+        frame_with(&mut app, entity, move |mut animator, _, time| {
+            animator.play(next, time)
+        });
+        let changes: [Change; 4] = [
+            |mut animator, time| animator.seek(0.5, time),
+            |mut animator, time| animator.set_speed(2.0, time),
+            |mut animator, time| animator.pause(time),
+            |mut animator, time| animator.resume(time),
+        ];
+        for (i, change) in core::iter::once(None).chain(changes.map(Some)).enumerate() {
+            if let Some(change) = change {
+                frame_with(&mut app, entity, move |animator, _, time| {
+                    change(animator, time)
+                });
+            }
+            let transitions = transitions_of(&app, entity);
+            assert_eq!(transitions.blend_clip(), Some(&run_clip), "change {i}");
+            assert!(!transitions.is_fading());
+            let slot = blend_slot_of(&app, entity);
+            assert_eq!(
+                slot.current,
+                expected_instance(&app, animator_of(&app, entity))
+            );
+            assert_eq!(slot.current.start_frame, 16);
+            assert_eq!(weight_now(&app, entity), 0.5);
+            if i < 3 {
+                // Neither the switch, `seek` nor `set_speed` moves the blended clip.
+                assert_eq!(slot.outgoing.rate, 1.0);
+                assert!(same_cycle(
+                    progress(&app, &slot.outgoing),
+                    now(&app).elapsed_secs() - start
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn pausing_the_animator_freezes_the_blend_and_its_ramp() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+        blend_to(&mut app, entity, &run_clip, 1.0, ms(1000));
+        run(&mut app, 2);
+
+        frame_with(&mut app, entity, |mut animator, _, time| {
+            animator.pause(time)
+        });
+        let paused = blend_slot_of(&app, entity);
+        let weight = weight_now(&app, entity);
+        assert_eq!(weight, 0.375);
+        assert_eq!(
+            (
+                paused.weight_rate,
+                paused.outgoing.rate,
+                paused.current.rate
+            ),
+            (0.0, 0.0, 0.0)
+        );
+        let elapsed = transitions_of(&app, entity).blend_elapsed(&now(&app));
+        assert_eq!(active_fades(&app), 0);
+        run(&mut app, 3);
+        assert_eq!(blend_slot_of(&app, entity), paused);
+        assert_eq!(blend_weight_of(&app, entity), weight);
+        assert_eq!(
+            transitions_of(&app, entity).blend_elapsed(&now(&app)),
+            elapsed
+        );
+
+        frame_with(&mut app, entity, |mut animator, _, time| {
+            animator.resume(time)
+        });
+        let outgoing = progress(&app, &paused.outgoing);
+        assert_eq!(weight_now(&app, entity), weight);
+        app.update();
+        assert!((weight_now(&app, entity) - (weight + 0.125)).abs() < 1e-6);
+        let slot = blend_slot_of(&app, entity);
+        assert!(same_cycle(progress(&app, &slot.outgoing), outgoing + 0.125));
+    }
+
+    #[test]
+    fn a_blend_on_a_paused_animator_holds_its_first_frame_until_resumed() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let animator = animator(&mut app, &walk).paused();
+        let entity = spawn(&mut app, animator);
+        blend_to(&mut app, entity, &run_clip, 0.5, ms(250));
+        let slot = blend_slot_of(&app, entity);
+        assert_eq!((slot.outgoing.rate, slot.weight_rate), (0.0, 0.0));
+        assert!(same_cycle(progress(&app, &slot.outgoing), 0.0));
+        assert_eq!(weight_now(&app, entity), 0.0);
+
+        frame_with(&mut app, entity, |_, mut transitions, time| {
+            let mut layer = transitions.blend_layer_mut().unwrap();
+            layer.seek(0.25, time).set_speed(2.0, time);
+        });
+        let held = blend_slot_of(&app, entity);
+        assert_eq!(held.outgoing.rate, 0.0);
+        assert!(same_cycle(progress(&app, &held.outgoing), 0.25));
+        run(&mut app, 3);
+        assert_eq!(blend_slot_of(&app, entity), held);
+        let transitions = transitions_of(&app, entity);
+        assert_eq!(transitions.blend_elapsed(&now(&app)), Some(0.25));
+        assert_eq!(transitions.blend_speed(), Some(2.0));
+        assert_eq!(blend_weight_of(&app, entity), 0.0);
+
+        frame_with(&mut app, entity, |mut animator, _, time| {
+            animator.resume(time)
+        });
+        assert_eq!(weight_now(&app, entity), 0.0);
+        assert!(same_cycle(
+            progress(&app, &blend_slot_of(&app, entity).outgoing),
+            0.25
+        ));
+        app.update();
+        let slot = blend_slot_of(&app, entity);
+        assert!(
+            same_cycle(progress(&app, &slot.outgoing), 0.5),
+            "at speed 2"
+        );
+        assert_eq!(weight_now(&app, entity), 0.25);
+        app.update();
+        assert_eq!(weight_now(&app, entity), 0.5);
+    }
+
+    #[test]
+    fn the_blend_layer_controls_only_the_blended_clip_from_the_frame_of_the_call() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let jump = clip(&mut app, 16, 8, true);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+        blend_to(&mut app, entity, &run_clip, 0.5, Duration::ZERO);
+
+        frame_with(&mut app, entity, |_, mut transitions, time| {
+            transitions
+                .blend_layer_mut()
+                .unwrap()
+                .set_speed(2.0, time)
+                .seek(0.5, time);
+        });
+        let start = now(&app).elapsed_secs();
+        let slot = blend_slot_of(&app, entity);
+        assert_eq!(slot.outgoing.rate, 2.0);
+        assert!(same_cycle(progress(&app, &slot.outgoing), 0.5));
+        assert_eq!(
+            slot.current,
+            expected_instance(&app, animator_of(&app, entity))
+        );
+        let at_speed_2 = |app: &App| {
+            let slot = blend_slot_of(app, entity);
+            slot.outgoing.rate == 2.0
+                && same_cycle(
+                    progress(app, &slot.outgoing),
+                    0.5 + 2.0 * (now(app).elapsed_secs() - start),
+                )
+        };
+
+        frame_with(&mut app, entity, |mut animator, _, time| {
+            animator.set_speed(3.0, time);
+            animator.seek(0.1, time);
+        });
+        assert_eq!(blend_slot_of(&app, entity).current.rate, 3.0);
+        assert!(
+            at_speed_2(&app),
+            "the animator does not move the blended clip"
+        );
+
+        blend_to(&mut app, entity, &run_clip, 0.25, Duration::ZERO);
+        assert!(
+            at_speed_2(&app),
+            "a later blend keeps its speed and position"
+        );
+        assert_eq!(transitions_of(&app, entity).blend_speed(), Some(2.0));
+
+        // Frozen for `play` where the layer is, at its own speed.
+        let live = blend_slot_of(&app, entity);
+        fade_to(&mut app, entity, &jump, ms(1000));
+        let frozen = blend_slot_of(&app, entity);
+        let shown = nearest_frame(&live.outgoing, now(&app).elapsed_secs_wrapped());
+        assert_eq!(frozen.frozen, 1);
+        assert!([frozen.frozen_frame_a, frozen.frozen_frame_b].contains(&shown));
+
+        // Odd values behave as on the animator, and stay off the GPU.
+        blend_to(&mut app, entity, &run_clip, 0.5, Duration::ZERO);
+        for speed in [f32::NAN, f32::INFINITY] {
+            frame_with(&mut app, entity, move |_, mut transitions, time| {
+                transitions
+                    .blend_layer_mut()
+                    .unwrap()
+                    .seek(-3.0, time)
+                    .set_speed(speed, time);
+            });
+            let slot = blend_slot_of(&app, entity);
+            assert!(slot.outgoing.rate.is_finite() && slot.outgoing.offset.is_finite());
+        }
+    }
+
+    #[test]
+    fn blends_reach_the_gpu_finite_and_continuous_across_the_clock_wrap() {
+        let mut app = app();
+        app.world_mut()
+            .resource_mut::<Time<Virtual>>()
+            .set_wrap_period(Duration::from_secs(1));
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let animator = animator(&mut app, &walk).with_speed(0.5);
+        let entity = spawn(&mut app, animator);
+        run(&mut app, 3);
+        blend_to(&mut app, entity, &run_clip, 0.75, ms(750)); // at 0.75 s
+
+        // Rising across the first wrap, held across the second.
+        let mut last: Option<f32> = None;
+        for frame in 0..14 {
+            let slot = blend_slot_of(&app, entity);
+            assert_eq!(weight_now(&app, entity), (0.125 * frame as f32).min(0.75));
+            let outgoing = progress(&app, &slot.outgoing);
+            if let Some(last) = last {
+                assert!(same_cycle(outgoing, last + 0.0625), "frame {frame}");
+            }
+            last = Some(outgoing);
+            app.update();
+        }
+        assert!(now(&app).elapsed_secs() > 2.0, "the clock wrapped twice");
+
+        for speed in [f32::NAN, f32::INFINITY] {
+            let animator = animator_of(&app, entity).clone().with_speed(speed);
+            let other = spawn(&mut app, animator);
+            blend_to(&mut app, other, &run_clip, 0.5, ms(250));
+            let slot = blend_slot_of(&app, other);
+            let floats = [
+                slot.current.rate,
+                slot.current.offset,
+                slot.outgoing.rate,
+                slot.outgoing.offset,
+                slot.weight_rate,
+                slot.weight_offset,
+            ];
+            assert!(floats.iter().all(|f| f.is_finite()), "{speed}: {slot:?}");
+        }
+    }
+
+    #[test]
+    fn repeated_blends_and_every_way_out_of_one_leave_nothing_behind() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator.clone());
+        blend_to(&mut app, entity, &run_clip, 0.5, ms(250));
+        let blend_buffer = blend_buffer_of(&app, entity);
+        stop_blend_of(&mut app, entity, Duration::ZERO);
+        let count = |app: &App| {
+            (
+                app.world().resource::<Assets<VatBlendMaterial>>().len(),
+                app.world().resource::<Assets<VatStandardMaterial>>().len(),
+                app.world().resource::<Assets<ShaderBuffer>>().len(),
+                buffer::<VatBlendInstance>(app, &blend_buffer).len(),
+            )
+        };
+        let before = count(&app);
+
+        for i in 0..60 {
+            let clip = if i % 3 == 0 { &walk } else { &run_clip };
+            match i % 4 {
+                0 | 1 => blend_to(&mut app, entity, clip, 0.25 * (i % 5) as f32, ms(250)),
+                2 => stop_blend_of(&mut app, entity, ms(125 * (i % 3) as u64)),
+                _ => fade_to(&mut app, entity, clip, ms(250)),
+            }
+            run(&mut app, i % 3);
+        }
+        stop_blend_of(&mut app, entity, Duration::ZERO);
+        run(&mut app, 3);
+        assert_eq!(count(&app), before);
+        assert_eq!(active_fades(&app), 0);
+        assert_eq!(
+            plain_slot_of(&app, entity),
+            expected_instance(&app, animator_of(&app, entity))
+        );
+
+        for exit in ["remove transitions", "remove animator", "despawn"] {
+            let material = std_material(&mut app);
+            let entity = spawn_on(&mut app, animator.clone(), &material);
+            blend_to(&mut app, entity, &run_clip, 0.5, Duration::ZERO);
+            let (tag, blend_buffer) = (tag_of(&app, entity), blend_buffer_of(&app, entity));
+            match exit {
+                "remove transitions" => {
+                    app.world_mut()
+                        .entity_mut(entity)
+                        .remove::<VatTransitions>();
+                }
+                "remove animator" => {
+                    app.world_mut().entity_mut(entity).remove::<VatAnimator>();
+                }
+                _ => app.world_mut().entity_mut(entity).despawn(),
+            }
+            app.update();
+            match exit {
+                "remove transitions" => assert_eq!(
+                    plain_slot_of(&app, entity),
+                    expected_instance(&app, animator_of(&app, entity))
+                ),
+                "remove animator" => {
+                    assert_eq!(plain_slot_of(&app, entity), VatInstanceData::default());
+                    assert_eq!(transitions_of(&app, entity).blend_clip(), None);
+                }
+                _ => {}
+            }
+            assert_eq!(
+                buffer::<VatBlendInstance>(&app, &blend_buffer)[tag],
+                VatBlendInstance::default(),
+                "{exit}"
+            );
+            assert_eq!(active_fades(&app), 0, "{exit}");
+        }
+    }
+
+    #[test]
+    fn a_blend_reaches_exactly_the_linked_meshes_and_survives_a_material_rebuild() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let (root, first) = root_with_mesh(&mut app, &walk);
+        let material = app
+            .world()
+            .get::<MeshMaterial3d<VatStandardMaterial>>(first)
+            .unwrap()
+            .0
+            .clone();
+        let source = app
+            .world()
+            .resource::<Assets<VatStandardMaterial>>()
+            .get(&material)
+            .unwrap()
+            .base
+            .clone();
+        let shared = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(source);
+        let second = app
+            .world_mut()
+            .spawn((MeshMaterial3d(shared.clone()), ChildOf(root)))
+            .id();
+        let other_animator = animator(&mut app, &walk).with_speed(0.25);
+        let other = spawn_on(&mut app, other_animator, &shared);
+        let other_slot = plain_slot_of(&app, other);
+
+        blend_to(&mut app, root, &run_clip, 0.5, Duration::ZERO);
+        for mesh in [first, second] {
+            let slot = blend_slot_of(&app, mesh);
+            assert_eq!(
+                slot.current,
+                expected_instance(&app, animator_of(&app, root))
+            );
+            assert_eq!(slot.outgoing.start_frame, 8);
+            assert_eq!(weight_now(&app, mesh), 0.5);
+        }
+        assert_eq!(plain_slot_of(&app, other), other_slot);
+
+        let blending = blend_slot_of(&app, second);
+        let replacement = std_material(&mut app);
+        app.world_mut()
+            .entity_mut(second)
+            .insert(MeshMaterial3d(replacement));
+        app.update();
+        assert!(!has::<MeshMaterial3d<StandardMaterial>>(&app, second));
+        let slot = blend_slot_of(&app, second);
+        assert_eq!(
+            (slot.current, slot.outgoing, slot.weight_offset),
+            (blending.current, blending.outgoing, blending.weight_offset)
+        );
+
+        stop_blend_of(&mut app, root, Duration::ZERO);
+        for mesh in [first, second] {
+            assert_eq!(
+                plain_slot_of(&app, mesh),
+                expected_instance(&app, animator_of(&app, root))
+            );
+        }
+        assert_eq!(plain_slot_of(&app, other), other_slot);
+    }
+
+    #[test]
+    fn a_held_blend_at_rest_does_no_per_frame_work() {
+        #[derive(Resource, Default)]
+        struct Touched {
+            buffers: bool,
+            transitions: usize,
+        }
+        let mut app = app();
+        app.init_resource::<Touched>().add_systems(
+            Last,
+            |buffers: Res<Assets<ShaderBuffer>>,
+             transitions: Query<Ref<VatTransitions>>,
+             mut touched: ResMut<Touched>| {
+                touched.buffers = buffers.is_changed();
+                touched.transitions = transitions.iter().filter(|t| t.is_changed()).count();
+            },
+        );
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+        blend_to(&mut app, entity, &run_clip, 0.5, ms(250));
+        app.update();
+        assert_eq!(active_fades(&app), 1, "rising");
+        app.update();
+        assert_eq!(app.world().resource::<Touched>().transitions, 1, "pinned");
+
+        for _ in 0..3 {
+            app.update();
+            let touched = app.world().resource::<Touched>();
+            assert_eq!((touched.buffers, touched.transitions), (false, 0));
+            assert_eq!(active_fades(&app), 0);
+            assert_eq!(weight_now(&app, entity), 0.5);
+        }
+    }
+
+    #[test]
+    fn a_blend_waits_while_the_animator_clip_is_not_loaded() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let late = missing_clip(&app);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+        blend_to(&mut app, entity, &run_clip, 1.0, ms(1000));
+        app.update();
+
+        let next = late.clone();
+        frame_with(&mut app, entity, move |mut animator, _, time| {
+            animator.play(next, time)
+        });
+        for _ in 0..3 {
+            assert_eq!(transitions_of(&app, entity).blend_clip(), Some(&run_clip));
+            assert_eq!(blend_weight_of(&app, entity), 0.25);
+            let slot = blend_slot_of(&app, entity);
+            assert_eq!((slot.weight_rate, slot.weight_offset), (0.0, 0.25));
+            assert_eq!(slot.outgoing.start_frame, 8);
+            app.update();
+        }
+
+        load(&mut app, &late, 16);
+        let mut frames = 0;
+        while blend_weight_of(&app, entity) == 0.25 {
+            assert!(frames < 3, "the weight never started to rise again");
+            frames += 1;
+            app.update();
+        }
+        assert_eq!(blend_weight_of(&app, entity), 0.375);
+        assert_eq!(blend_slot_of(&app, entity).current.start_frame, 16);
+    }
+
+    #[test]
+    fn stopping_a_blend_that_shows_nothing_drops_it_and_a_second_stop_changes_nothing() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let missing = missing_clip(&app);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+
+        // Held at 0, and of a clip that is not loaded.
+        for (clip, weight) in [(&run_clip, 0.0), (&missing, 0.5)] {
+            blend_to(&mut app, entity, clip, weight, Duration::ZERO);
+            app.update();
+            stop_blend_of(&mut app, entity, ms(1000));
+            assert_eq!(transitions_of(&app, entity).blend_clip(), None);
+            assert_eq!(
+                plain_slot_of(&app, entity),
+                expected_instance(&app, animator_of(&app, entity))
+            );
+        }
+
+        blend_to(&mut app, entity, &run_clip, 0.5, Duration::ZERO);
+        stop_blend_of(&mut app, entity, ms(1000));
+        run(&mut app, 2);
+        assert_eq!(blend_weight_of(&app, entity), 0.375);
+        // Already falling to 0: the fall goes on as it was, 0.0625 a frame.
+        stop_blend_of(&mut app, entity, ms(250));
+        assert_eq!(blend_weight_of(&app, entity), 0.3125);
+        app.update();
+        assert_eq!(blend_weight_of(&app, entity), 0.25);
+        // `blend` holds it again, still falling to 0, where it now stays.
+        blend_to(&mut app, entity, &run_clip, 0.0, ms(250));
+        assert_eq!(blend_weight_of(&app, entity), 0.1875);
+        run(&mut app, 6);
+        assert_eq!(transitions_of(&app, entity).blend_clip(), Some(&run_clip));
+        assert_eq!(blend_weight_of(&app, entity), 0.0);
+        stop_blend_of(&mut app, entity, ms(250));
+        assert_eq!(transitions_of(&app, entity).blend_clip(), None);
+        assert_fading(&app, entity, false);
+
+        blend_to(&mut app, entity, &run_clip, 0.5, Duration::ZERO);
+        stop_blend_of(&mut app, entity, ms(1000));
+        stop_blend_of(&mut app, entity, Duration::ZERO);
+        assert_eq!(transitions_of(&app, entity).blend_clip(), None);
+        assert_fading(&app, entity, false);
+    }
+
+    #[test]
+    fn a_blended_clip_removed_and_added_again_hides_then_returns_at_its_weight() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let (root, mesh) = root_with_mesh(&mut app, &walk);
+        blend_to(&mut app, root, &run_clip, 0.5, Duration::ZERO);
+        app.update();
+
+        app.world_mut()
+            .resource_mut::<Assets<VatAnimationClip>>()
+            .remove(&run_clip);
+        // Asset events reach the plugin a frame later.
+        run(&mut app, 2);
+        assert_eq!(transitions_of(&app, root).blend_clip(), Some(&run_clip));
+        assert_eq!(blend_weight_of(&app, root), 0.0);
+        assert_eq!(weight_now(&app, mesh), 0.0);
+
+        load(&mut app, &run_clip, 8);
+        run(&mut app, 2);
+        assert_eq!(blend_weight_of(&app, root), 0.5);
+        assert_eq!(weight_now(&app, mesh), 0.5);
+        assert_eq!(blend_slot_of(&app, mesh).outgoing.start_frame, 8);
+    }
+
+    /// The weight of `frame` in a frozen slot.
+    fn frozen_share(slot: &VatBlendInstance, frame: u32) -> f32 {
+        [
+            (slot.frozen_frame_a, 1.0 - slot.frozen_mix),
+            (slot.frozen_frame_b, slot.frozen_mix),
+        ]
+        .iter()
+        .filter(|(f, _)| *f == frame)
+        .map(|(_, w)| w)
+        .sum()
+    }
+
+    #[test]
+    fn interrupting_a_fade_out_of_a_blend_not_resolved_yet_freezes_what_it_showed() {
+        for (loaded, weight) in [(false, 0.5), (false, 1.0), (true, 0.5)] {
+            let mut app = post_update_app(false);
+            let [walk, run_clip, jump] = still_clips(&mut app);
+            let blended = if loaded { run_clip } else { missing_clip(&app) };
+            let animator = animator(&mut app, &walk).with_speed(0.0).with_elapsed(0.5);
+            let entity = spawn(&mut app, animator);
+            blend_to(&mut app, entity, &blended, weight, Duration::ZERO);
+            let walk_frame =
+                nearest_frame(&expected_instance(&app, animator_of(&app, entity)), 0.0);
+
+            // After `VatSystems`, so the blend's pose is left to the next frame's sync.
+            app.world_mut().resource_mut::<PostUpdateFade>().0 = Some((jump, ms(1000)));
+            app.update();
+            // Before it, one frame into that fade: jump (frame 33) at 0.125.
+            fade_to(&mut app, entity, &walk, ms(1000));
+            let slot = blend_slot_of(&app, entity);
+            assert_eq!(slot.frozen, 1);
+            let expected = if loaded {
+                // Walk and run (frame 17) at 0.4375 each; jump is the lightest and is dropped.
+                [(walk_frame, 0.5), (17, 0.5)]
+            } else {
+                [(walk_frame, 0.875), (33, 0.125)]
+            };
+            for (frame, share) in expected {
+                assert!(
+                    (frozen_share(&slot, frame) - share).abs() < 1e-5,
+                    "loaded {loaded}, weight {weight}: frame {frame} is not at {share} in {slot:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_blend_of_two_clips_that_are_not_loaded_waits_for_both() {
+        let mut app = app();
+        let walk = missing_clip(&app);
+        let late = missing_clip(&app);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+        blend_to(&mut app, entity, &late, 0.5, ms(250));
+        app.update();
+
+        load(&mut app, &late, 8);
+        for _ in 0..3 {
+            app.update();
+            assert_eq!(
+                blend_weight_of(&app, entity),
+                0.0,
+                "the animator's clip is missing"
+            );
+            assert_eq!(blend_slot_of(&app, entity).weight_rate, 0.0);
+        }
+
+        load(&mut app, &walk, 0);
+        let mut frames = 0;
+        while blend_weight_of(&app, entity) == 0.0 {
+            assert!(frames < 3, "the weight never started to rise");
+            frames += 1;
+            app.update();
+        }
+        assert_eq!(blend_weight_of(&app, entity), 0.25);
+        app.update();
+        assert_eq!(weight_now(&app, entity), 0.5);
+    }
+
+    #[test]
+    fn play_during_a_blend_being_stopped_fades_out_of_the_pose_on_screen() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let jump = clip(&mut app, 16, 8, true);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+        blend_to(&mut app, entity, &run_clip, 0.5, Duration::ZERO);
+        stop_blend_of(&mut app, entity, ms(1000));
+        app.update();
+        let live = blend_slot_of(&app, entity);
+
+        fade_to(&mut app, entity, &jump, ms(1000));
+        let t = now(&app).elapsed_secs_wrapped();
+        let transitions = transitions_of(&app, entity);
+        assert!(transitions.is_fading());
+        assert_eq!(transitions.blend_clip(), None);
+        let slot = blend_slot_of(&app, entity);
+        assert_eq!(slot.frozen, 1);
+        assert_eq!(weight_now(&app, entity), 1.0);
+        assert!((pose(&slot, t) - pose(&live, t)).abs() <= 0.5 + 1e-3);
+    }
+
+    #[test]
+    fn switching_the_animator_clip_directly_keeps_a_blend_being_stopped_until_it_ends() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let jump = clip(&mut app, 16, 8, true);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+        blend_to(&mut app, entity, &run_clip, 0.5, Duration::ZERO);
+        stop_blend_of(&mut app, entity, ms(500));
+
+        frame_with(&mut app, entity, move |mut animator, _, time| {
+            animator.play(jump, time)
+        });
+        for weight in [0.375, 0.25, 0.125] {
+            assert_eq!(transitions_of(&app, entity).blend_clip(), Some(&run_clip));
+            let slot = blend_slot_of(&app, entity);
+            assert_eq!(slot.current.start_frame, 16);
+            assert_eq!(slot.outgoing.start_frame, 8);
+            assert_eq!(weight_now(&app, entity), weight);
+            app.update();
+        }
+        assert_eq!(transitions_of(&app, entity).blend_clip(), None);
+        assert_eq!(
+            plain_slot_of(&app, entity),
+            expected_instance(&app, animator_of(&app, entity))
+        );
+    }
+
+    #[test]
+    fn play_during_a_blend_on_a_paused_animator_fades_out_the_still_pose() {
+        for weight in [0.5, 1.0] {
+            let mut app = app();
+            let walk = clip(&mut app, 0, 8, true);
+            let run_clip = clip(&mut app, 8, 8, true);
+            let jump = clip(&mut app, 16, 8, true);
+            let animator = animator(&mut app, &walk).paused();
+            let entity = spawn(&mut app, animator);
+            blend_to(&mut app, entity, &run_clip, weight, Duration::ZERO);
+            run(&mut app, 2);
+            let live = blend_slot_of(&app, entity);
+            assert_eq!((live.current.rate, live.outgoing.rate), (0.0, 0.0));
+
+            fade_to(&mut app, entity, &jump, ms(1000));
+            let t = now(&app).elapsed_secs_wrapped();
+            let slot = blend_slot_of(&app, entity);
+            assert!(animator_of(&app, entity).is_playing());
+            assert!(slot.current.rate > 0.0, "the new clip plays");
+            assert!(transitions_of(&app, entity).is_fading());
+            assert_eq!(weight_now(&app, entity), 1.0);
+            if weight == 1.0 {
+                assert_eq!(slot.frozen, 0);
+                assert_eq!(slot.outgoing.start_frame, 8, "the blended clip fades out");
+                assert_eq!(slot.outgoing.rate, 0.0, "still, as it was when paused");
+            } else {
+                assert_eq!(slot.frozen, 1);
+                for frame in [&live.current, &live.outgoing].map(|data| nearest_frame(data, t)) {
+                    assert_eq!(frozen_share(&slot, frame), 0.5, "{slot:?}");
+                }
+            }
+            app.update();
+            assert_eq!(weight_now(&app, entity), 0.875, "weight {weight}");
+            assert_eq!(blend_slot_of(&app, entity).outgoing.rate, 0.0);
+        }
+    }
+
+    #[test]
+    fn a_pose_carried_over_while_the_animator_is_paused_stays_still() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let late = missing_clip(&app);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+        // Walk plays on at full weight while the fade waits for its clip.
+        fade_to(&mut app, entity, &late, ms(1000));
+        frame_with(&mut app, entity, |mut animator, _, time| {
+            animator.pause(time)
+        });
+
+        fade_to(&mut app, entity, &run_clip, ms(1000));
+        for _ in 0..3 {
+            let slot = blend_slot_of(&app, entity);
+            assert_eq!(slot.outgoing.start_frame, 0, "walk fades out");
+            assert_eq!(slot.outgoing.rate, 0.0, "still, as it was when paused");
+            assert!(slot.current.rate > 0.0, "the new clip plays");
+            app.update();
+        }
+        assert!(weight_now(&app, entity) < 1.0, "the fade runs");
+    }
+
+    #[test]
+    fn blending_the_same_target_every_frame_arrives_on_time() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+        for frame in 0..10 {
+            blend_to(&mut app, entity, &run_clip, 1.0, ms(1000));
+            let expected = (0.125 * frame as f32).min(1.0);
+            assert_eq!(blend_weight_of(&app, entity), expected, "frame {frame}");
+            assert!((weight_now(&app, entity) - expected).abs() < 1e-6);
+        }
+        assert_eq!(active_fades(&app), 0);
+    }
+
+    #[test]
+    fn stopping_every_frame_drops_the_blend_on_time() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+        blend_to(&mut app, entity, &run_clip, 0.5, Duration::ZERO);
+        for expected in [0.5, 0.375, 0.25, 0.125] {
+            stop_blend_of(&mut app, entity, ms(500));
+            assert_eq!(blend_weight_of(&app, entity), expected);
+        }
+        stop_blend_of(&mut app, entity, ms(500));
+        assert_eq!(transitions_of(&app, entity).blend_clip(), None);
+        assert_eq!(
+            plain_slot_of(&app, entity),
+            expected_instance(&app, animator_of(&app, entity))
+        );
+    }
+
+    #[test]
+    fn an_animator_replaced_in_place_does_not_pass_on_its_fade_or_blend() {
+        for blend in [true, false] {
+            let mut app = app();
+            let walk = clip(&mut app, 0, 8, true);
+            let run_clip = clip(&mut app, 8, 8, true);
+            let (root, mesh) = root_with_mesh(&mut app, &walk);
+            if blend {
+                blend_to(&mut app, root, &run_clip, 0.5, Duration::ZERO);
+            } else {
+                fade_to(&mut app, root, &run_clip, ms(1000));
+            }
+            // Plays the clip the fade leads into, so only the replacement can end it.
+            let fresh = animator(&mut app, &run_clip);
+            app.world_mut().entity_mut(root).insert(fresh);
+            app.update();
+            let transitions = transitions_of(&app, root);
+            assert!(!transitions.is_fading(), "blend: {blend}");
+            assert_eq!(transitions.blend_clip(), None, "blend: {blend}");
+            assert_eq!(
+                plain_slot_of(&app, mesh),
+                expected_instance(&app, animator_of(&app, root))
+            );
+            assert_eq!(active_fades(&app), 0);
+
+            // One started on the next animator before `PostUpdate` stays.
+            let fresh = animator(&mut app, &walk);
+            app.world_mut().entity_mut(root).insert(fresh);
+            blend_to(&mut app, root, &run_clip, 0.5, Duration::ZERO);
+            assert_eq!(transitions_of(&app, root).blend_clip(), Some(&run_clip));
+            assert_eq!(weight_now(&app, mesh), 0.5);
+        }
+    }
+
+    #[test]
+    fn a_linked_mesh_that_gets_its_own_animator_leaves_the_blend_of_its_root() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let (root, mesh) = root_with_mesh(&mut app, &walk);
+        blend_to(&mut app, root, &run_clip, 0.5, Duration::ZERO);
+        // Past the frame that revisits a mesh whose material was just swapped.
+        app.update();
+        assert_fading(&app, mesh, true);
+
+        let own = animator(&mut app, &walk).with_speed(0.5);
+        app.world_mut().entity_mut(mesh).insert(own);
+        app.update();
+        assert_eq!(
+            plain_slot_of(&app, mesh),
+            expected_instance(&app, animator_of(&app, mesh))
+        );
+        assert_eq!(transitions_of(&app, root).blend_clip(), Some(&run_clip));
+    }
+
+    #[test]
+    fn an_animator_inserted_where_a_blend_waits_puts_its_meshes_on_the_blend_material() {
+        // The animator its own mesh, and a root with a linked mesh.
+        for linked in [false, true] {
+            let mut app = app();
+            let walk = clip(&mut app, 0, 8, true);
+            let run_clip = clip(&mut app, 8, 8, true);
+            let (source, mesh) = if linked {
+                root_with_mesh(&mut app, &walk)
+            } else {
+                let animator = animator(&mut app, &walk);
+                let entity = spawn(&mut app, animator);
+                (entity, entity)
+            };
+            app.world_mut().entity_mut(source).remove::<VatAnimator>();
+            app.update();
+            // Blended with another animator's state while this one has none.
+            let (time, other) = (now(&app), animator(&mut app, &walk));
+            app.world_mut()
+                .get_mut::<VatTransitions>(source)
+                .unwrap()
+                .blend(&other, run_clip.clone(), 0.5, Duration::ZERO, &time);
+            app.update();
+            assert_fading(&app, mesh, false);
+
+            let animator = animator(&mut app, &walk);
+            app.world_mut().entity_mut(source).insert(animator);
+            app.update();
+            let slot = blend_slot_of(&app, mesh);
+            assert_eq!(
+                slot.current,
+                expected_instance(&app, animator_of(&app, source)),
+                "linked: {linked}"
+            );
+            assert_eq!(slot.outgoing.start_frame, 8);
+            assert_eq!(weight_now(&app, mesh), 0.5);
+        }
+    }
+
+    #[test]
+    fn the_blended_clip_becomes_the_animator_clip_without_a_restart() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+        blend_to(&mut app, entity, &run_clip, 1.0, Duration::ZERO);
+        run(&mut app, 2);
+        let live = blend_slot_of(&app, entity);
+
+        let next = run_clip.clone();
+        frame_with(
+            &mut app,
+            entity,
+            move |mut animator, mut transitions, time| {
+                let elapsed = transitions.blend_elapsed(time).unwrap();
+                transitions.play(&mut animator, next, ms(500), time);
+                animator.seek(elapsed, time);
+            },
+        );
+        let start = now(&app).elapsed_secs();
+        let t = now(&app).elapsed_secs_wrapped();
+        let slot = blend_slot_of(&app, entity);
+        assert_eq!(animator_of(&app, entity).current_clip(), &run_clip);
+        assert_eq!(slot.current.start_frame, 8);
+        let run_at = progress(&app, &live.outgoing);
+        assert!(
+            same_cycle(progress(&app, &slot.current), run_at),
+            "no restart"
+        );
+        assert!((pose(&slot, t) - pose(&live, t)).abs() < 1e-3, "no jump");
+
+        run(&mut app, 4);
+        assert_eq!(
+            plain_slot_of(&app, entity),
+            expected_instance(&app, animator_of(&app, entity))
+        );
+        let plain = plain_slot_of(&app, entity);
+        assert!(same_cycle(
+            progress(&app, &plain),
+            run_at + now(&app).elapsed_secs() - start
+        ));
+    }
+
+    #[test]
+    fn editing_the_plain_material_reaches_the_blend_material_and_keeps_its_slots() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+        blend_to(&mut app, entity, &run_clip, 0.5, Duration::ZERO);
+        let (buffer, slot) = (blend_buffer_of(&app, entity), blend_slot_of(&app, entity));
+
+        let plain = app.world().get::<FadingFrom>(entity).unwrap().0.clone();
+        let red = Color::srgb(1.0, 0.0, 0.0);
+        app.world_mut()
+            .resource_mut::<Assets<VatStandardMaterial>>()
+            .get_mut(&plain)
+            .unwrap()
+            .base
+            .base_color = red;
+        // Asset events reach the plugin a frame later.
+        run(&mut app, 2);
+        let material = &app
+            .world()
+            .get::<MeshMaterial3d<VatBlendMaterial>>(entity)
+            .unwrap()
+            .0;
+        let blend = app
+            .world()
+            .resource::<Assets<VatBlendMaterial>>()
+            .get(material)
+            .unwrap();
+        assert_eq!(blend.base.base_color, red);
+        assert_eq!(blend.extension.instance, buffer, "the same slot buffer");
+        assert_eq!(blend_slot_of(&app, entity), slot);
+    }
+
+    #[test]
+    fn an_instant_blend_on_a_paused_animator_holds_the_first_frame_at_its_weight() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let animator = animator(&mut app, &walk).paused();
+        let entity = spawn(&mut app, animator);
+        blend_to(&mut app, entity, &run_clip, 0.5, Duration::ZERO);
+        let slot = blend_slot_of(&app, entity);
+        assert_eq!(slot.outgoing.start_frame, 8);
+        assert_eq!((slot.outgoing.rate, slot.weight_rate), (0.0, 0.0));
+        assert!(same_cycle(progress(&app, &slot.outgoing), 0.0));
+        assert_eq!(weight_now(&app, entity), 0.5);
+        run(&mut app, 3);
+        assert_eq!(blend_slot_of(&app, entity), slot);
+        assert_eq!(blend_weight_of(&app, entity), 0.5);
     }
 }

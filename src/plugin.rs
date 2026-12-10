@@ -21,12 +21,14 @@ pub const OPENVAT_COMMON_SHADER_HANDLE: Handle<Shader> =
 
 /// The plugin's systems in [`PostUpdate`], where playback state is sent to the GPU: they write
 /// the instance data of every VAT mesh and trigger [`VatClipFinished`], and with the `blending`
-/// feature they bring crossfades up to date and move fading meshes to their blend material.
+/// feature they bring crossfades and blends up to date and move the meshes showing one to their
+/// blend material.
 ///
-/// Change playback (the [`VatAnimator`] methods, `VatTransitions::play`) before this set for the
-/// change to be shown this frame; a change made after it is shown a frame later. Anywhere in
-/// [`Update`] is before it. A system in [`PostUpdate`] that changes playback must be ordered
-/// `.before(VatSystems)` or `.after(VatSystems)`, never left unordered.
+/// Change playback (the [`VatAnimator`] methods, and the `VatTransitions` ones such as `play`,
+/// `blend` and `stop_blend`) before this set for the change to be shown this frame; a change
+/// made after it is shown a frame later. Anywhere in [`Update`] is before it. A system in
+/// [`PostUpdate`] that changes playback must be ordered `.before(VatSystems)` or
+/// `.after(VatSystems)`, never left unordered.
 ///
 /// [`VatClipFinished`]: crate::data::VatClipFinished
 /// [`VatAnimator`]: crate::data::VatAnimator
@@ -89,7 +91,10 @@ impl Plugin for OpenVatPlugin {
             .configure_sets(PostUpdate, VatSystems.before(AssetEventSystems))
             .add_systems(
                 PostUpdate,
-                (update_instance_data, track_clip_finish).in_set(VatSystems),
+                // A change made by a `VatClipFinished` observer shows from the next frame, always.
+                (update_instance_data, track_clip_finish)
+                    .chain()
+                    .in_set(VatSystems),
             );
 
         #[cfg(feature = "blending")]

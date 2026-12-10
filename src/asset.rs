@@ -187,39 +187,57 @@ mod tests {
     fn test_duration_normal() {
         let clip = make_clip(0, 60, 30.0, true);
         let d = clip.duration().unwrap();
-        assert!((d - 2.0).abs() < f32::EPSILON, "60 frames at 30fps = 2.0s, got {d}");
+        assert!(
+            (d - 2.0).abs() < f32::EPSILON,
+            "60 frames at 30fps = 2.0s, got {d}"
+        );
     }
 
     #[test]
     fn test_duration_with_offset_start() {
         let clip = make_clip(10, 40, 30.0, false);
         let d = clip.duration().unwrap();
-        assert!((d - 1.0).abs() < f32::EPSILON, "30 frames at 30fps = 1.0s, got {d}");
+        assert!(
+            (d - 1.0).abs() < f32::EPSILON,
+            "30 frames at 30fps = 1.0s, got {d}"
+        );
     }
 
     #[test]
     fn test_duration_zero_frames_returns_none() {
         let clip = make_clip(10, 10, 30.0, true);
-        assert!(clip.duration().is_none(), "Zero-frame clip should return None");
+        assert!(
+            clip.duration().is_none(),
+            "Zero-frame clip should return None"
+        );
     }
 
     #[test]
     fn test_duration_zero_framerate_returns_none() {
         let clip = make_clip(0, 60, 0.0, true);
-        assert!(clip.duration().is_none(), "Zero framerate should return None");
+        assert!(
+            clip.duration().is_none(),
+            "Zero framerate should return None"
+        );
     }
 
     #[test]
     fn test_duration_negative_framerate_returns_none() {
         let clip = make_clip(0, 60, -1.0, true);
-        assert!(clip.duration().is_none(), "Negative framerate should return None");
+        assert!(
+            clip.duration().is_none(),
+            "Negative framerate should return None"
+        );
     }
 
     #[test]
     fn test_duration_end_before_start_returns_none() {
         // Medium #5: end_frame < start_frame must NOT panic
         let clip = make_clip(50, 10, 30.0, true);
-        assert!(clip.duration().is_none(), "Inverted range should return None (0 frames)");
+        assert!(
+            clip.duration().is_none(),
+            "Inverted range should return None (0 frames)"
+        );
     }
 
     #[test]
@@ -268,7 +286,10 @@ mod tests {
     fn test_start_time_normal() {
         let clip = make_clip(30, 60, 30.0, true);
         let st = clip.start_time();
-        assert!((st - 1.0).abs() < f32::EPSILON, "Frame 30 at 30fps = 1.0s, got {st}");
+        assert!(
+            (st - 1.0).abs() < f32::EPSILON,
+            "Frame 30 at 30fps = 1.0s, got {st}"
+        );
     }
 
     #[test]
@@ -439,7 +460,8 @@ mod tests {
             "looping": true
         }"#;
 
-        let clip: VatAnimationClip = serde_json::from_str(json).expect("Clip deserialization failed");
+        let clip: VatAnimationClip =
+            serde_json::from_str(json).expect("Clip deserialization failed");
         assert_eq!(clip.start_frame, 5);
         assert_eq!(clip.end_frame, 25);
         assert_eq!(clip.frame_count(), 20);
