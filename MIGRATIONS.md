@@ -22,7 +22,10 @@ its observer shows from the next frame.
 ### Blending
 
 The optional `blending` feature adds `VatTransitions`, which crossfades between clips and mixes
-two clips at a fixed weight; see "Blending" in the README.
+two clips at a fixed weight; see "Blending" in the README. Every `VatAnimator` comes with a
+`VatTransitions` (a required component), so a query for it matches every animator; to treat some
+animators differently, give them a marker component of your own. Query the two as `VatPlayback`,
+and observe `VatTransitionFinished` to learn when a crossfade has played out.
 
 ## 0.19 → 0.20
 

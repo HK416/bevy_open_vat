@@ -41,7 +41,6 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
         WorldAssetRoot(fox),
         Transform::from_scale(Vec3::splat(0.02)).with_rotation(Quat::from_rotation_y(0.5)),
         VatAnimator::new(remap_info, vat_texture, walk.clone()),
-        VatTransitions::new(),
     ));
     commands.insert_resource(Clips {
         walk,
@@ -91,11 +90,10 @@ fn play_one_shot(
     keys: Res<ButtonInput<KeyCode>>,
     time: Res<Time>,
     clips: Res<Clips>,
-    fox: Single<(&mut VatAnimator, &mut VatTransitions)>,
+    fox: Single<VatPlayback>,
 ) {
     if let (true, Some(one_shot)) = (keys.just_pressed(KeyCode::Space), &clips.one_shot) {
-        let (mut animator, mut transitions) = fox.into_inner();
-        transitions.play(&mut animator, one_shot.clone(), FADE, &time);
+        fox.into_inner().play(one_shot.clone(), FADE, &time);
     }
 }
 
@@ -104,10 +102,10 @@ fn fade_back_to_walk(
     finished: On<VatClipFinished>,
     time: Res<Time>,
     clips: Res<Clips>,
-    mut foxes: Query<(&mut VatAnimator, &mut VatTransitions)>,
+    mut foxes: Query<VatPlayback>,
 ) {
-    if let Ok((mut animator, mut transitions)) = foxes.get_mut(finished.entity) {
-        transitions.play(&mut animator, clips.walk.clone(), FADE, &time);
+    if let Ok(mut fox) = foxes.get_mut(finished.entity) {
+        fox.play(clips.walk.clone(), FADE, &time);
     }
 }
 

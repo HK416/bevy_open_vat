@@ -21,7 +21,9 @@ pub mod texture;
 pub mod prelude {
     pub use crate::asset::{OsRemap, RemapInfo, VatAnimationClip};
     #[cfg(feature = "blending")]
-    pub use crate::blend::{VatBlendLayer, VatPipelineCompilation, VatTransitions};
+    pub use crate::blend::{
+        VatBlendLayer, VatPipelineCompilation, VatPlayback, VatTransitionFinished, VatTransitions,
+    };
     pub use crate::data::{VatAnimator, VatAnimatorOf, VatClipFinished};
     pub use crate::material::OpenVatExtension;
     pub use crate::plugin::{OpenVatPlugin, VatSystems};

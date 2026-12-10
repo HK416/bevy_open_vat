@@ -118,9 +118,14 @@ and holds a second clip mixed over the animator's at a fixed weight.
 bevy_open_vat = { version = "0.20.1", features = ["blending"] }
 ```
 
-Add `VatTransitions` next to the `VatAnimator` (on the scene root for a glTF scene) and switch
-clips with `VatTransitions::play` instead of `VatAnimator::play`. Every mesh linked to the
-animator fades with it.
+Every `VatAnimator` gets a `VatTransitions` next to it automatically (on the scene root for a glTF
+scene). Query the two together as `VatPlayback` and switch clips with its `play` instead of
+`VatAnimator::play`. Every mesh linked to the animator fades with it. Read state through its
+`animator` and `transitions` fields, which marks neither changed. `VatPlayback` borrows both
+components mutably, so a system that only reads should query `(&VatAnimator, &VatTransitions)`
+(or `VatPlaybackReadOnly`) to run alongside other readers. The same methods exist on
+`VatTransitions` itself, taking the animator as an argument, for code that holds the two
+components separately.
 
 <!-- needs to be ignored since we can't enable features for doctests -->
 ```rust,ignore
@@ -136,7 +141,6 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
     commands.spawn((
         WorldAssetRoot(asset_server.load(GltfAssetLabel::Scene(0).from_asset("model.glb"))),
         VatAnimator::new(remap_info, vat_texture, walk),
-        VatTransitions::new(),
     ));
 }
 
@@ -144,15 +148,19 @@ fn start_running(
     keys: Res<ButtonInput<KeyCode>>,
     time: Res<Time>,
     asset_server: Res<AssetServer>,
-    mut animators: Query<(&mut VatAnimator, &mut VatTransitions)>,
+    mut foxes: Query<VatPlayback>,
 ) {
     if keys.just_pressed(KeyCode::Space) {
         let run = asset_server.load("model_remap.json#Run");
-        for (mut animator, mut transitions) in &mut animators {
+        for mut fox in &mut foxes {
             // Plays `run` from its start while the pose shown now fades out over 0.25 s.
-            transitions.play(&mut animator, run.clone(), Duration::from_millis(250), &time);
+            fox.play(run.clone(), Duration::from_millis(250), &time);
         }
     }
+}
+
+fn say_when_done(finished: On<VatTransitionFinished>) {
+    info!("{} now shows {:?} alone", finished.entity, finished.clip);
 }
 ```
 
@@ -170,13 +178,20 @@ fn start_running(
   the clip loads. Fading out a clip that is not loaded switches instantly.
 * **State:** `is_fading()`, `outgoing_weight(&time)` and `outgoing_clip()` (the clip faded out,
   while it plays on rather than as a frozen pose) report the fade.
+* **End:** When the weight reaches 0, `VatTransitionFinished { entity, clip }` is triggered on the
+  animator's entity, once, after the frame's GPU data is written (a `play` from its observer shows
+  from the next frame). A fade cut short (`Duration::ZERO`, `VatAnimator::play` to another clip,
+  another `play` or a `blend`, the removal of the animator or of `VatTransitions`) and a blend
+  never trigger it.
 * **Limits:** A fade has one outgoing pose, and its weight always falls linearly.
 
 Only meshes that are fading or blending are drawn with a separate blend material, whose shader
 reads both poses. For as long as the fade or blend lasts, such a mesh has a `MeshMaterial3d` of
 that blend material instead of its `MeshMaterial3d<VatStandardMaterial>`, so a query for the
-plain material component does not find it meanwhile. Every other mesh, including those of
-animators without `VatTransitions`, is drawn exactly as without the feature.
+plain material component does not find it meanwhile. Every other mesh is drawn exactly as without
+the feature.
+
+`VatTransitions` can be removed from an animator; it then cannot fade until one is added again.
 
 The first time a mesh and material combination fades or blends, the blend material's pipelines have
 to be compiled. On platforms where Bevy compiles pipelines in the background (not macOS or the web),
@@ -187,9 +202,11 @@ the compilation: a frame or two once the graphics driver has cached the shaders,
 longer the first time an application runs. Set it like any resource, for example with
 `app.insert_resource(VatPipelineCompilation::Async)`; it can be changed at any time.
 
-To compile them while loading instead, on any platform, blend the animator's own clip at weight 0
-for a frame or two while its meshes are in view, which puts them on the blend material, and stop
-it afterwards:
+To compile them while loading instead, on any platform, blend the animator's own clip at weight 0,
+which puts its meshes on the blend material, and stop the blend once loading is done. The meshes
+must be in view for a frame or two for their pipelines to be requested; the compilation itself
+then takes as long as it takes, waited for under `Blocking`, in the background under `Async` (with
+the meshes missing until it is done).
 
 ```rust,ignore
 transitions.blend(&animator, animator.current_clip().clone(), 0.0, Duration::ZERO, &time);
@@ -199,9 +216,9 @@ transitions.stop_blend(Duration::ZERO, &time);
 
 #### Blending two clips at a fixed weight
 
-`VatTransitions::blend` mixes a second clip over the animator's and holds it there, for example
-to walk at 70% and run at 30%, or to lean an idle toward a tired pose as a character tires.
-`stop_blend` fades it out and ends it.
+`blend` (of `VatPlayback`, or `VatTransitions`) mixes a second clip over the animator's and holds
+it there, for example to walk at 70% and run at 30%, or to lean an idle toward a tired pose as a
+character tires. `stop_blend` fades it out and ends it.
 
 ```rust,ignore
 use std::time::Duration;
@@ -219,20 +236,19 @@ struct Effort {
 fn set_effort(
     time: Res<Time>,
     effort: Res<Effort>,
-    mut animators: Query<(&VatAnimator, &mut VatTransitions)>,
+    mut foxes: Query<VatPlayback>,
 ) {
     if !effort.is_changed() {
         return;
     }
-    for (animator, mut transitions) in &mut animators {
+    for mut fox in &mut foxes {
         // The run mixed over the animator's walk, at its new weight 0.2 s from now, a bit faster.
-        transitions
-            .blend(animator, effort.run.clone(), effort.weight, Duration::from_millis(200), &time)
+        fox.blend(effort.run.clone(), effort.weight, Duration::from_millis(200), &time)
             .set_speed(1.2, &time);
     }
 }
 
-// Later: transitions.stop_blend(Duration::from_millis(300), &time);
+// Later: fox.stop_blend(Duration::from_millis(300), &time);
 ```
 
 * **Held weight:** The weight moves linearly to the given value and stays there, at 0 too, until

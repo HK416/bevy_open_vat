@@ -61,6 +61,7 @@ pub struct VatClipFinished {
 #[derive(Debug, Clone, Component, Reflect)]
 #[reflect(Component)]
 #[require(Transform, Visibility)]
+#[cfg_attr(feature = "blending", require(crate::blend::VatTransitions))]
 #[component(on_insert = anchor_on_insert)]
 pub struct VatAnimator {
     /// Handle to the remapping info asset.
@@ -169,7 +170,8 @@ impl VatAnimator {
     /// Switches to `clip` and plays it from the start.
     ///
     /// To play a clip backwards from its end, set a negative speed and `seek` to its duration.
-    /// With the `blending` feature, `VatTransitions::play` switches clips with a crossfade instead.
+    /// With the `blending` feature, `VatPlayback::play` (or `VatTransitions::play`) switches clips
+    /// with a crossfade instead.
     pub fn play(&mut self, clip: Handle<VatAnimationClip>, time: &Time) {
         self.current_clip = clip;
         self.is_playing = true;

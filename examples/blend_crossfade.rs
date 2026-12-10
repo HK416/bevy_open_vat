@@ -1,7 +1,7 @@
 //! Crossfading between VAT animations. Run with `--features blending`.
 //!
 //! Space switches both foxes to the next clip:
-//! * Left fox: crossfades with `VatTransitions`.
+//! * Left fox: crossfades with `VatPlayback::play`.
 //! * Right fox: switches instantly with `VatAnimator::play`, for comparison.
 
 use std::time::Duration;
@@ -25,6 +25,10 @@ struct Clips {
     next: usize,
 }
 
+/// The fox that switches clips without a crossfade.
+#[derive(Component)]
+struct Instantly;
+
 #[derive(Component)]
 struct Help;
 
@@ -43,13 +47,8 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
             .with_rotation(Quat::from_rotation_y(0.5))
     };
 
-    commands.spawn((
-        WorldAssetRoot(fox.clone()),
-        at(-1.5),
-        animator(),
-        VatTransitions::new(),
-    ));
-    commands.spawn((WorldAssetRoot(fox), at(1.5), animator()));
+    commands.spawn((WorldAssetRoot(fox.clone()), at(-1.5), animator()));
+    commands.spawn((WorldAssetRoot(fox), at(1.5), animator(), Instantly));
 
     commands.insert_resource(Clips { clips, next: 1 });
     commands.spawn((
@@ -79,32 +78,28 @@ fn switch_clips(
     keys: Res<ButtonInput<KeyCode>>,
     time: Res<Time>,
     mut clips: ResMut<Clips>,
-    mut foxes: Query<(&mut VatAnimator, Option<&mut VatTransitions>)>,
+    mut foxes: Query<(VatPlayback, Has<Instantly>)>,
 ) {
     if !keys.just_pressed(KeyCode::Space) {
         return;
     }
     let clip = clips.clips[clips.next].clone();
     clips.next = (clips.next + 1) % clips.clips.len();
-    for (mut animator, transitions) in &mut foxes {
-        match transitions {
-            Some(mut transitions) => {
-                transitions.play(&mut animator, clip.clone(), CROSSFADE, &time);
-            }
-            None => animator.play(clip.clone(), &time),
+    for (mut fox, instantly) in &mut foxes {
+        if instantly {
+            fox.animator.play(clip.clone(), &time);
+        } else {
+            fox.play(clip.clone(), CROSSFADE, &time);
         }
     }
 }
 
 fn update_text(
     time: Res<Time>,
-    transitions: Query<&VatTransitions>,
+    crossfading: Single<&VatTransitions, Without<Instantly>>,
     mut text: Single<&mut Text, With<Help>>,
 ) {
-    let weight = transitions
-        .iter()
-        .next()
-        .map_or(0.0, |transitions| transitions.outgoing_weight(&time));
+    let weight = crossfading.outgoing_weight(&time);
     text.0 = format!(
         "Space: switch both foxes to the next clip\n\
          Left: crossfades over {:.1} s (outgoing weight {weight:.2})\n\

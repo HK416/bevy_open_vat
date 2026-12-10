@@ -24,10 +24,10 @@ pub const OPENVAT_COMMON_SHADER_HANDLE: Handle<Shader> =
 /// feature they bring crossfades and blends up to date and move the meshes showing one to their
 /// blend material.
 ///
-/// Change playback (the [`VatAnimator`] methods, and the `VatTransitions` ones such as `play`,
-/// `blend` and `stop_blend`) before this set for the change to be shown this frame; a change
-/// made after it is shown a frame later. Anywhere in [`Update`] is before it. A system in
-/// [`PostUpdate`] that changes playback must be ordered `.before(VatSystems)` or
+/// Change playback (the [`VatAnimator`] methods, and those of `VatPlayback` and `VatTransitions`
+/// such as `play`, `blend` and `stop_blend`) before this set for the change to be shown this
+/// frame; a change made after it is shown a frame later. Anywhere in [`Update`] is before it. A
+/// system in [`PostUpdate`] that changes playback must be ordered `.before(VatSystems)` or
 /// `.after(VatSystems)`, never left unordered.
 ///
 /// [`VatClipFinished`]: crate::data::VatClipFinished

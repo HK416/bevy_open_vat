@@ -93,7 +93,6 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>, args: Res<Args>
             Transform::from_xyz(x * SPACING - offset, 0., z * SPACING - offset)
                 .with_scale(Vec3::splat(0.01)),
             animator,
-            VatTransitions::new(),
             next,
         ));
     }
@@ -124,20 +123,20 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>, args: Res<Args>
 fn switch_clips(
     time: Res<Time>,
     clips: Res<Clips>,
-    mut foxes: Query<(&mut VatAnimator, &mut VatTransitions, &mut NextSwitch)>,
+    mut foxes: Query<(VatPlayback, &mut NextSwitch)>,
 ) {
     let now = time.elapsed_secs();
-    for (mut animator, mut transitions, mut next) in &mut foxes {
+    for (mut fox, mut next) in &mut foxes {
         if now < next.at {
             continue;
         }
         let current = clips
             .0
             .iter()
-            .position(|clip| clip == animator.current_clip())
+            .position(|clip| clip == fox.animator.current_clip())
             .unwrap_or(0);
         let other = (current + 1 + next.random() as usize % (clips.0.len() - 1)) % clips.0.len();
-        transitions.play(&mut animator, clips.0[other].clone(), CROSSFADE, &time);
+        fox.play(clips.0[other].clone(), CROSSFADE, &time);
         next.schedule(now);
     }
 }
