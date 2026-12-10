@@ -1,6 +1,6 @@
 [package]
 name = "bevy_open_vat"
-version = "0.20.0"
+version = "0.20.1"
 edition = "2024"
 rust-version = "1.97.1"
 description = "OpenVAT (Vertex Animation Texture) plugin for Bevy"
