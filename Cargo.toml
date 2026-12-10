@@ -19,8 +19,7 @@ exclude = [
 default = ["exr"]
 # OpenVAT exports EXR textures. Disable if your VAT textures use another format.
 exr = ["bevy/exr"]
-# Enables cross-fading between two animations, or two non-consecutive frames within the same animation
-# Must also be enabled per-`VatAnimator`, see `VatAnimator::with_blending`
+# Crossfades between clips with `blend::VatTransitions`.
 blending = []
 
 [dependencies]
@@ -39,6 +38,14 @@ bevy = { version = "0.20", features = ["exr", "x11", "wayland"] }
 
 [[example]]
 name = "blend_crossfade"
+required-features = ["blending"]
+
+[[example]]
+name = "blend_one_shot"
+required-features = ["blending"]
+
+[[example]]
+name = "blend_crowd"
 required-features = ["blending"]
 
 [profile.dev.package."*"]

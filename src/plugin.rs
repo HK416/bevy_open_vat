@@ -19,6 +19,20 @@ pub const OPENVAT_PREPASS_SHADER_HANDLE: Handle<Shader> =
 pub const OPENVAT_COMMON_SHADER_HANDLE: Handle<Shader> =
     uuid_handle!("a1b2c3d4-e5f6-7890-abcd-ef1234567890");
 
+/// The plugin's systems in [`PostUpdate`], where playback state is sent to the GPU: they write
+/// the instance data of every VAT mesh and trigger [`VatClipFinished`], and with the `blending`
+/// feature they bring crossfades up to date and move fading meshes to their blend material.
+///
+/// Change playback (the [`VatAnimator`] methods, `VatTransitions::play`) before this set for the
+/// change to be shown this frame; a change made after it is shown a frame later. Anywhere in
+/// [`Update`] is before it. A system in [`PostUpdate`] that changes playback must be ordered
+/// `.before(VatSystems)` or `.after(VatSystems)`, never left unordered.
+///
+/// [`VatClipFinished`]: crate::data::VatClipFinished
+/// [`VatAnimator`]: crate::data::VatAnimator
+#[derive(SystemSet, Debug, Hash, PartialEq, Eq, Clone)]
+pub struct VatSystems;
+
 /// Main plugin for OpenVAT, setting up assets, materials, and systems.
 pub struct OpenVatPlugin;
 
@@ -63,8 +77,6 @@ impl Plugin for OpenVatPlugin {
                 Update,
                 (
                     compact_vat_textures,
-                    #[cfg(feature = "blending")]
-                    crate::system::sync_blend_materials,
                     link_vat_meshes,
                     auto_setup_vat_materials,
                     update_vat_aabbs,
@@ -73,19 +85,14 @@ impl Plugin for OpenVatPlugin {
             )
             // Buffer writes must land before this frame's asset events are flushed,
             // otherwise the render world sees them a frame after the matching `MeshTag` changes.
-            // Both systems read clip events, so both see a load on the same (next) frame.
+            // The set's systems read clip events, so all see a load on the same (next) frame.
+            .configure_sets(PostUpdate, VatSystems.before(AssetEventSystems))
             .add_systems(
                 PostUpdate,
-                (update_instance_data, track_clip_finish).before(AssetEventSystems),
+                (update_instance_data, track_clip_finish).in_set(VatSystems),
             );
 
-        // A settled fade changes the animator, which the systems above must see this frame.
         #[cfg(feature = "blending")]
-        app.add_systems(
-            PostUpdate,
-            crate::system::settle_blends
-                .before(update_instance_data)
-                .before(track_clip_finish),
-        );
+        crate::blend::build(app);
     }
 }

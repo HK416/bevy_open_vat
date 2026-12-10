@@ -13,7 +13,7 @@
 - **Smooth Interpolation:** Supports frame blending for fluid animation playback.
 - **PBR Compatible:** Built on top of Bevy's `StandardMaterial`, fully supporting lighting, shadows, normal maps, vertex colors, motion vectors (TAA) and the depth pre-pass.
 - **Flexible Control:** Per-entity play, pause, seek, and speed control without animation pops, plus one-shot clips with a `VatClipFinished` event.
-- **Animation Blending:** Crossfade between two animations or two different time offsets within the same animation. Requires `features = ["blending"]`.
+- **Animation Blending:** Crossfade from one clip to the next with `VatTransitions`, at no cost to meshes that are not fading. Requires `features = ["blending"]`.
 
 ## Installation
 
@@ -77,6 +77,8 @@ fn setup(
 
 Animation time advances on the GPU, so change playback through the `VatAnimator` methods.
 They re-anchor at the current time, so the animation continues from where it is instead of jumping.
+Changes made in `Update` show the same frame. A `PostUpdate` system that changes playback must be
+ordered against the `VatSystems` set: before it to show the same frame, after it for the next.
 
 ```rust
 use bevy::prelude::*;
@@ -108,45 +110,83 @@ there. Meshes added under the parent later (for example equipment) are linked wh
 
 ### Blending
 
-With the `blending` feature enabled, an animator can crossfade to (or blend with) a second clip. This 
-can be either a static blend, with the blend amount being driven by the CPU, or a GPU-driven timed 
-crossfade.
+With the `blending` feature, `VatTransitions` crossfades an animator from one clip to the next.
 
 ```toml
-bevy_open_vat = { version = "^0.20.1", features = ["blending"] }
+bevy_open_vat = { version = "0.20", features = ["blending"] }
 ```
+
+Add `VatTransitions` next to the `VatAnimator` (on the scene root for a glTF scene) and switch
+clips with `VatTransitions::play` instead of `VatAnimator::play`. Every mesh linked to the
+animator fades with it.
 
 <!-- needs to be ignored since we can't enable features for doctests -->
 ```rust,ignore
+use std::time::Duration;
+
 use bevy::prelude::*;
 use bevy_open_vat::prelude::*;
 
-fn blend(time: Res<Time>, mut animators: Query<&mut VatAnimator>, clip: Handle<VatAnimationClip>) {
-    for mut animator in &mut animators {
-        // Fade to `clip` from its start over 0.3 s; it then becomes the animator's clip.
-        animator.crossfade_to(clip.clone(), 0., 0.3, &time);
+fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
+    let remap_info: Handle<RemapInfo> = asset_server.load("model_remap.json");
+    let vat_texture: Handle<Image> = asset_server.load("model_vat.exr");
+    let walk = asset_server.load("model_remap.json#Walk");
+    commands.spawn((
+        WorldAssetRoot(asset_server.load(GltfAssetLabel::Scene(0).from_asset("model.glb"))),
+        VatAnimator::new(remap_info, vat_texture, walk),
+        VatTransitions::new(),
+    ));
+}
 
-        // Or hold a fixed mix of two poses. Blending a clip over itself at another time
-        // blends two frames of the same animation.
-        let current = animator.current_clip().clone();
-        animator.set_blend(current, 0.5, 0.25, &time);
-        animator.fade_blend_weight(0., 1., &time); // fading to 0 removes the blend layer
+fn start_running(
+    keys: Res<ButtonInput<KeyCode>>,
+    time: Res<Time>,
+    asset_server: Res<AssetServer>,
+    mut animators: Query<(&mut VatAnimator, &mut VatTransitions)>,
+) {
+    if keys.just_pressed(KeyCode::Space) {
+        let run = asset_server.load("model_remap.json#Run");
+        for (mut animator, mut transitions) in &mut animators {
+            // Plays `run` from its start while the pose shown now fades out over 0.25 s.
+            transitions.play(&mut animator, run.clone(), Duration::from_millis(250), &time);
+        }
     }
 }
 ```
 
-On top of enabling the feature, blending must be enabled per-`VatAnimator`. Call 
-`VatAnimator::new(..).with_blending()`, or `.set_blending(true)`. The VAT meshes will then use 
-a variant of the vertex animation material compiled with the blend shader. The blend variant of the
-shader reads up to twice as many texels as the default, so the cheaper shader is used when blending
-is disabled.
+* **Immediate switch:** The animator plays the new clip from the call on, so `current_clip()`,
+  `elapsed()` and `VatClipFinished` refer to it. The clip being faded out never finishes.
+* **Fade:** The outgoing clip keeps playing as it did while its weight falls linearly from 1 to 0
+  over the given duration. `Duration::ZERO` switches instantly and cancels a running fade.
+* **Control during a fade:** Pausing the animator pauses the whole fade, and `set_speed` only
+  changes the new clip. Switching clips with `VatAnimator::play` cuts the fade; `seek`, `pause`,
+  `resume` and `set_speed` keep it.
+* **Interruptions:** Calling `VatTransitions::play` during a fade starts the new fade from the
+  pose on screen. If it mixes two poses, it is frozen and only approximate: each clip in it is
+  rounded to its nearest baked frame, and only the two heaviest frames are kept.
+* **Loading:** A fade to a clip that is still loading holds the outgoing pose at full weight until
+  the clip loads. Fading out a clip that is not loaded switches instantly.
+* **State:** `is_fading()` and `outgoing_weight(&time)` report the fade.
+* **Limits:** A fade has one outgoing pose, and its weight always falls linearly.
 
-Only the primary clip triggers `VatClipFinished`; a non-looping blend layer holds its last frame.
-A timed crossfade will automatically switch the blend layer to become the primary layer when the
-crossfade duration elapses, `VatClipFinished` will trigger for the blended layer once it becomes
-the primary and then finishes.
+Only meshes that are fading are drawn with a separate blend material, whose shader reads both
+poses. Every other mesh, including those of animators without `VatTransitions`, is drawn exactly
+as without the feature.
 
-See `examples/blend_crossfade.rs`.
+The first time a mesh and material combination fades, the blend material's pipelines have to be
+compiled. On platforms where Bevy compiles pipelines in the background (not macOS or the web),
+the `VatPipelineCompilation` resource chooses what happens meanwhile: `Blocking`, the default,
+waits for them, which costs one stall but never leaves the mesh undrawn; `Async` never stalls, but
+the mesh is missing until they are ready when its first fade starts. Either lasts as long as the
+compilation: a frame or two once the graphics driver has cached the shaders, and noticeably longer
+the first time an application runs. Set it like any resource, for example with
+`app.insert_resource(VatPipelineCompilation::Async)`; it can be changed at any time.
+
+Examples (run with `--features blending`):
+
+* `examples/blend_crossfade.rs`: two foxes switch clips, one with a crossfade and one instantly.
+* `examples/blend_one_shot.rs`: a one-shot clip over a loop, fading back on `VatClipFinished`.
+* `examples/blend_crowd.rs`: a crowd of foxes, each crossfading at its own random times.
 
 ### Rendering notes
 

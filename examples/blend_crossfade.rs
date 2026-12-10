@@ -1,38 +1,29 @@
-//! Blending between VAT animations. Run with `--features blending`.
+//! Crossfading between VAT animations. Run with `--features blending`.
 //!
-//! * Left fox: crossfades to the next clip on Space.
-//! * Middle fox: blends two poses of the same clip, half a cycle apart; Up/Down change the weight.
-//! * Right fox: plays without blending, for comparison. B toggles blending on it.
+//! Space switches both foxes to the next clip:
+//! * Left fox: crossfades with `VatTransitions`.
+//! * Right fox: switches instantly with `VatAnimator::play`, for comparison.
+
+use std::time::Duration;
 
 use bevy::prelude::*;
 use bevy_open_vat::prelude::*;
 
-const CROSSFADE_SECONDS: f32 = 0.4;
+const CROSSFADE: Duration = Duration::from_millis(400);
 
 fn main() {
     App::new()
         .add_plugins((DefaultPlugins, OpenVatPlugin))
         .add_systems(Startup, setup)
-        .add_systems(
-            Update,
-            (crossfade, adjust_weight, toggle_blending, update_text),
-        )
+        .add_systems(Update, (switch_clips, update_text))
         .run();
 }
 
 #[derive(Resource)]
-struct Clips(Vec<Handle<VatAnimationClip>>);
-
-#[derive(Component)]
-struct Crossfader {
+struct Clips {
+    clips: Vec<Handle<VatAnimationClip>>,
     next: usize,
 }
-
-#[derive(Component)]
-struct FrameBlender;
-
-#[derive(Component)]
-struct Plain;
 
 #[derive(Component)]
 struct Help;
@@ -54,21 +45,13 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
 
     commands.spawn((
         WorldAssetRoot(fox.clone()),
-        at(-3.),
-        animator().with_blending(),
-        Crossfader { next: 1 },
+        at(-1.5),
+        animator(),
+        VatTransitions::new(),
     ));
+    commands.spawn((WorldAssetRoot(fox), at(1.5), animator()));
 
-    let mut blender = animator().with_blending();
-
-    // The same clip blended over itself: Walk is 17 frames at 30 fps, so a half-cycle is ~0.28 s.
-    blender.set_blend(clips[0].clone(), 17. / 30. / 2., 0.5, &Time::default());
-
-    commands.spawn((WorldAssetRoot(fox.clone()), at(0.), blender, FrameBlender));
-
-    commands.spawn((WorldAssetRoot(fox), at(3.), animator(), Plain));
-
-    commands.insert_resource(Clips(clips));
+    commands.insert_resource(Clips { clips, next: 1 });
     commands.spawn((
         Camera3d::default(),
         Transform::from_xyz(0., 2.5, 8.).looking_at(Vec3::new(0., 1., 0.), Vec3::Y),
@@ -92,73 +75,40 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
     ));
 }
 
-fn crossfade(
+fn switch_clips(
     keys: Res<ButtonInput<KeyCode>>,
     time: Res<Time>,
-    clips: Res<Clips>,
-    mut foxes: Query<(&mut VatAnimator, &mut Crossfader)>,
+    mut clips: ResMut<Clips>,
+    mut foxes: Query<(&mut VatAnimator, Option<&mut VatTransitions>)>,
 ) {
     if !keys.just_pressed(KeyCode::Space) {
         return;
     }
-    for (mut animator, mut fader) in &mut foxes {
-        let clip = clips.0[fader.next].clone();
-        animator.crossfade_to(clip, 0.0, CROSSFADE_SECONDS, &time);
-        fader.next = (fader.next + 1) % clips.0.len();
-    }
-}
-
-fn adjust_weight(
-    keys: Res<ButtonInput<KeyCode>>,
-    time: Res<Time>,
-    mut foxes: Query<&mut VatAnimator, With<FrameBlender>>,
-) {
-    let delta = match (
-        keys.pressed(KeyCode::ArrowUp),
-        keys.pressed(KeyCode::ArrowDown),
-    ) {
-        (true, false) => 0.5,
-        (false, true) => -0.5,
-        _ => return,
-    };
-    for mut animator in &mut foxes {
-        // `set_blend_weight` clamps to 0..=1, so it's fine to go .
-        let weight = animator.blend_weight(&time) + delta * time.delta_secs();
-        animator.set_blend_weight(weight, &time);
-    }
-}
-
-fn toggle_blending(
-    keys: Res<ButtonInput<KeyCode>>,
-    mut foxes: Query<&mut VatAnimator, With<Plain>>,
-) {
-    if keys.just_pressed(KeyCode::KeyB) {
-        for mut animator in &mut foxes {
-            let enabled = animator.blending();
-            animator.set_blending(!enabled);
+    let clip = clips.clips[clips.next].clone();
+    clips.next = (clips.next + 1) % clips.clips.len();
+    for (mut animator, transitions) in &mut foxes {
+        match transitions {
+            Some(mut transitions) => {
+                transitions.play(&mut animator, clip.clone(), CROSSFADE, &time);
+            }
+            None => animator.play(clip.clone(), &time),
         }
     }
 }
 
 fn update_text(
     time: Res<Time>,
-    crossfaders: Query<&VatAnimator, With<Crossfader>>,
-    blenders: Query<&VatAnimator, With<FrameBlender>>,
-    plain: Query<&VatAnimator, With<Plain>>,
+    transitions: Query<&VatTransitions>,
     mut text: Single<&mut Text, With<Help>>,
 ) {
-    let fade = crossfaders
+    let weight = transitions
         .iter()
         .next()
-        .map_or(0.0, |animator| animator.blend_weight(&time));
-    let frame = blenders
-        .iter()
-        .next()
-        .map_or(0.0, |animator| animator.blend_weight(&time));
-    let plain = plain.iter().next().is_some_and(VatAnimator::blending);
+        .map_or(0.0, |transitions| transitions.outgoing_weight(&time));
     text.0 = format!(
-        "Space: crossfade the left fox to the next clip (fade weight {fade:.2})\n\
-         Up/Down: middle fox's weight between two poses of Walk ({frame:.2})\n\
-         B: toggle the blend shader on the right fox (on: {plain})"
+        "Space: switch both foxes to the next clip\n\
+         Left: crossfades over {:.1} s (outgoing weight {weight:.2})\n\
+         Right: switches instantly",
+        CROSSFADE.as_secs_f32()
     );
 }

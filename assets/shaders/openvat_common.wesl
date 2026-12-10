@@ -14,10 +14,17 @@ struct VatInstanceData {
     looping: u32,
 };
 
-// A second clip mixed over the first with a weight ramping over time.
+// A fading mesh's slot: both poses and the outgoing pose's weight. Mirrors `blend.rs`.
 @if(VAT_BLEND)
-struct VatBlendData {
-    layer: VatInstanceData,
+struct VatBlendInstance {
+    current: VatInstanceData,
+    outgoing: VatInstanceData,
+    // When `frozen` is non-zero the outgoing pose is these two frames, mixed by `frozen_mix`.
+    frozen_frame_a: u32,
+    frozen_frame_b: u32,
+    frozen_mix: f32,
+    frozen: u32,
+    // The outgoing pose's weight is `saturate(time * weight_rate + weight_offset)`.
     weight_rate: f32,
     weight_offset: f32,
 };
@@ -26,12 +33,22 @@ struct VatBlendData {
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var vat_texture: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(102) var<uniform> ext: OpenVatParams;
-@group(constants::MATERIAL_BIND_GROUP) @binding(103) var<storage, read> instance_data: array<VatInstanceData>;
 @if(VAT_BLEND)
-@group(constants::MATERIAL_BIND_GROUP) @binding(104) var<storage, read> blend_data: array<VatBlendData>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(103) var<storage, read> blend_data: array<VatBlendInstance>;
+@else
+@group(constants::MATERIAL_BIND_GROUP) @binding(103) var<storage, read> instance_data: array<VatInstanceData>;
 
 // --- Utility Functions ---
 
+@if(VAT_BLEND)
+fn get_blend_data_safe(tag: u32) -> VatBlendInstance {
+    let len = arrayLength(&blend_data);
+    if len == 0u {
+        return VatBlendInstance();
+    }
+    return blend_data[tag % len];
+}
+@else
 fn get_vat_data_safe(tag: u32) -> VatInstanceData {
     let len = arrayLength(&instance_data);
     if len == 0u {
@@ -39,15 +56,6 @@ fn get_vat_data_safe(tag: u32) -> VatInstanceData {
     }
     let safe_tag = tag % len;
     return instance_data[safe_tag];
-}
-
-@if(VAT_BLEND)
-fn get_blend_data_safe(tag: u32) -> VatBlendData {
-    let len = arrayLength(&blend_data);
-    if len == 0u {
-        return VatBlendData(VatInstanceData(0u, 0u, 0.0, 0.0, 1u), 0.0, 0.0);
-    }
-    return blend_data[tag % len];
 }
 
 // The texels to read for an instance at the given shader time, and how far to blend between them.
@@ -131,47 +139,63 @@ fn vat_normal(s: VatSample) -> vec3<f32> {
     return blender_to_bevy(normalize(mix(n_curr, n_next, s.blend)));
 }
 
-// --- Blended poses ---
+// --- Crossfade (`VAT_BLEND`) ---
+// The vertex shaders call these under the names of the single-pose functions above.
 
-// The primary layer `a`, and an optional layer `b` mixed in by `weight`.
-// If `VAT_BLEND` is false, `weight` is always 0 and `b` is never read.
-struct VatPose {
-    a: VatSample,
-    b: VatSample,
+// Both poses of a fading mesh, and the outgoing pose's weight.
+@if(VAT_BLEND)
+struct VatBlendSample {
+    current: VatSample,
+    outgoing: VatSample,
     weight: f32,
 };
 
-fn vat_pose(tag: u32, time: f32, uv_vat: vec2<f32>) -> VatPose {
-    let a = vat_sample(get_vat_data_safe(tag), time, uv_vat);
-    var pose = VatPose(a, a, 0.);
-    @if(VAT_BLEND) {
-        let blend = get_blend_data_safe(tag);
-        pose.weight = saturate(time * blend.weight_rate + blend.weight_offset);
-        if pose.weight > 0. {
-            pose.b = vat_sample(blend.layer, time, uv_vat);
-        }
+@if(VAT_BLEND)
+fn vat_blend_sample(data: VatBlendInstance, time: f32, uv_vat: vec2<f32>) -> VatBlendSample {
+    var outgoing: VatSample;
+    if data.frozen != 0u {
+        // A clip of no frames shows its `start_frame`, which addresses each frozen frame.
+        let a = vat_sample(VatInstanceData(data.frozen_frame_a, 0u, 0.0, 0.0, 0u), time, uv_vat);
+        let b = vat_sample(VatInstanceData(data.frozen_frame_b, 0u, 0.0, 0.0, 0u), time, uv_vat);
+        outgoing = VatSample(a.column, a.row_curr, b.row_curr, data.frozen_mix);
+    } else {
+        outgoing = vat_sample(data.outgoing, time, uv_vat);
     }
-    return pose;
+    let weight = time * data.weight_rate + data.weight_offset;
+    // Non-finite (all exponent bits set) counts as 0; a comparison may be optimized not to see NaN.
+    let finite = (bitcast<u32>(weight) & 0x7f800000u) != 0x7f800000u;
+    return VatBlendSample(
+        vat_sample(data.current, time, uv_vat),
+        outgoing,
+        select(0.0, saturate(weight), finite),
+    );
 }
 
-// The weight is uniform per instance, so these branches only skip the texture reads of a layer
-// that does not contribute.
-fn vat_pose_position(pose: VatPose, v_pos: vec3<f32>) -> vec3<f32> {
-    if pose.weight <= 0. {
-        return vat_position(pose.a, v_pos);
-    }
-    if pose.weight >= 1. {
-        return vat_position(pose.b, v_pos);
-    }
-    return mix(vat_position(pose.a, v_pos), vat_position(pose.b, v_pos), pose.weight);
+@if(VAT_BLEND)
+fn vat_blend_position(s: VatBlendSample, v_pos: vec3<f32>) -> vec3<f32> {
+    return mix(vat_position(s.current, v_pos), vat_position(s.outgoing, v_pos), s.weight);
 }
 
-fn vat_pose_normal(pose: VatPose) -> vec3<f32> {
-    if pose.weight <= 0. {
-        return vat_normal(pose.a);
-    }
-    if pose.weight >= 1. {
-        return vat_normal(pose.b);
-    }
-    return normalize(mix(vat_normal(pose.a), vat_normal(pose.b), pose.weight));
+// Mixes two normals into a unit normal. Opposite normals cancel out: use the heavier one instead
+// of normalizing a zero vector.
+@if(VAT_BLEND)
+fn vat_mix_normals(a: vec3<f32>, b: vec3<f32>, t: f32) -> vec3<f32> {
+    let mixed = mix(a, b, t);
+    let len_sq = dot(mixed, mixed);
+    return select(normalize(select(a, b, t > 0.5)), mixed * inverseSqrt(len_sq), len_sq > 1e-8);
+}
+
+// `vat_normal` for the outgoing pose. Unlike neighbouring frames of one clip, the two frames of a
+// frozen pose can come from different clips and face opposite ways.
+@if(VAT_BLEND)
+fn vat_outgoing_normal(s: VatSample) -> vec3<f32> {
+    let half = i32(textureDimensions(vat_texture).y / 2u);
+    let n_curr = vat_load(s.column, s.row_curr + half) * 2.0 - 1.0;
+    let n_next = vat_load(s.column, s.row_next + half) * 2.0 - 1.0;
+    return blender_to_bevy(vat_mix_normals(n_curr, n_next, s.blend));
+}
+
+@if(VAT_BLEND)
+fn vat_blend_normal(s: VatBlendSample) -> vec3<f32> {
+    return vat_mix_normals(vat_normal(s.current), vat_outgoing_normal(s.outgoing), s.weight);
 }
