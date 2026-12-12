@@ -928,9 +928,23 @@ fn trigger_transitions_finished(mut finished: ResMut<FinishedTransitions>, mut c
     }
 }
 
-/// The plain material a fading mesh returns to. A copy of the mesh needs it too.
-#[derive(Component, Clone)]
-struct FadingFrom(Handle<VatStandardMaterial>);
+/// On a mesh that is fading or blending, in place of its `MeshMaterial3d<VatStandardMaterial>`:
+/// the plain material the mesh was taken off, which it returns to when the fade or blend ends.
+///
+/// The plugin inserts and removes it; it can only be read. To change the material of such a mesh,
+/// insert a `MeshMaterial3d<VatStandardMaterial>` as on any other mesh: the fade goes on with the
+/// new material, from the same frame if it is inserted before [`VatSystems`], and this component
+/// then holds the new material.
+// A copy of the mesh needs it too.
+#[derive(Component, Debug, Clone)]
+pub struct VatFadingFrom(Handle<VatStandardMaterial>);
+
+impl VatFadingFrom {
+    /// The plain material of the mesh.
+    pub fn material(&self) -> &Handle<VatStandardMaterial> {
+        &self.0
+    }
+}
 
 /// Meshes that got a VAT material, a link or an animator since the last swap, which may have to
 /// join or leave a fade.
@@ -1280,7 +1294,7 @@ fn swap_materials(
     meshes: Query<(
         Option<&MeshMaterial3d<VatStandardMaterial>>,
         Option<&MeshMaterial3d<VatBlendMaterial>>,
-        Option<&FadingFrom>,
+        Option<&VatFadingFrom>,
         Has<VatAnimator>,
         Option<&VatAnimatorOf>,
     )>,
@@ -1339,7 +1353,7 @@ fn swap_materials(
             .is_some_and(VatTransitions::has_second_pose);
         let (from, recovered) = match (from, blend) {
             (Some(from), _) => (Some(from.0.clone()), false),
-            // A copy can come without `FadingFrom`: find the plain material of its blend material.
+            // A copy can come without `VatFadingFrom`: find the plain material of its blend material.
             (None, Some(blend)) => {
                 let found = cache
                     .iter()
@@ -1371,22 +1385,22 @@ fn swap_materials(
                 commands
                     .entity(mesh)
                     .remove::<MeshMaterial3d<VatStandardMaterial>>()
-                    .insert((MeshMaterial3d(blend), FadingFrom(plain.0.clone())));
+                    .insert((MeshMaterial3d(blend), VatFadingFrom(plain.0.clone())));
             }
             (true, None, Some(from)) if recovered => {
-                commands.entity(mesh).insert(FadingFrom(from));
+                commands.entity(mesh).insert(VatFadingFrom(from));
             }
             (false, None, Some(from)) => {
                 commands
                     .entity(mesh)
-                    .remove::<(MeshMaterial3d<VatBlendMaterial>, FadingFrom)>()
+                    .remove::<(MeshMaterial3d<VatBlendMaterial>, VatFadingFrom)>()
                     .insert(MeshMaterial3d(from));
             }
             // Rebuilt while leaving the fade: the new plain material stays.
             (false, Some(_), Some(_)) => {
                 commands
                     .entity(mesh)
-                    .remove::<(MeshMaterial3d<VatBlendMaterial>, FadingFrom)>();
+                    .remove::<(MeshMaterial3d<VatBlendMaterial>, VatFadingFrom)>();
             }
             _ => {}
         }
@@ -2504,6 +2518,82 @@ pub(crate) mod tests {
         );
     }
 
+    /// What an app does to give one fading mesh a variant of its material, such as a translucent
+    /// copy: read `VatFadingFrom`, insert the copy as the plain material.
+    #[test]
+    fn a_plain_material_inserted_on_a_fading_mesh_replaces_the_one_it_fades_from() {
+        let mut app = app();
+        let walk = clip(&mut app, 0, 8, true);
+        let run_clip = clip(&mut app, 8, 8, true);
+        let animator = animator(&mut app, &walk);
+        let entity = spawn(&mut app, animator);
+        let first = app
+            .world()
+            .get::<MeshMaterial3d<VatStandardMaterial>>(entity)
+            .unwrap()
+            .0
+            .clone();
+        fade_to(&mut app, entity, &run_clip, ms(1000));
+        let fading = blend_slot_of(&app, entity);
+        let from = app.world().get::<VatFadingFrom>(entity).unwrap();
+        assert_eq!(*from.material(), first);
+
+        let mut copy = app
+            .world()
+            .resource::<Assets<VatStandardMaterial>>()
+            .get(&first)
+            .unwrap()
+            .clone();
+        copy.base.base_color.set_alpha(0.5);
+        // Slots are handed out per material, so a copy needs a buffer of its own.
+        copy.extension.instance = app
+            .world_mut()
+            .resource_mut::<Assets<ShaderBuffer>>()
+            .add(ShaderBuffer::from(vec![VatInstanceData::default()]));
+        let copy = app
+            .world_mut()
+            .resource_mut::<Assets<VatStandardMaterial>>()
+            .add(copy);
+        app.world_mut()
+            .entity_mut(entity)
+            .insert(MeshMaterial3d(copy.clone()));
+        app.update();
+
+        let from = app.world().get::<VatFadingFrom>(entity).unwrap();
+        assert_eq!(*from.material(), copy);
+        let blend = &app
+            .world()
+            .get::<MeshMaterial3d<VatBlendMaterial>>(entity)
+            .unwrap()
+            .0;
+        let blend = app
+            .world()
+            .resource::<Assets<VatBlendMaterial>>()
+            .get(blend)
+            .unwrap();
+        assert_eq!(blend.base.base_color.alpha(), 0.5, "drawn with the copy");
+        let slot = blend_slot_of(&app, entity);
+        assert_eq!(slot.current, fading.current);
+        assert_eq!(slot.outgoing, fading.outgoing);
+        assert_eq!(
+            (slot.weight_rate, slot.weight_offset),
+            (fading.weight_rate, fading.weight_offset)
+        );
+
+        run(&mut app, 8);
+        assert!(!has::<VatFadingFrom>(&app, entity));
+        let after = &app
+            .world()
+            .get::<MeshMaterial3d<VatStandardMaterial>>(entity)
+            .unwrap()
+            .0;
+        assert_eq!(*after, copy, "back on the copy");
+        assert_eq!(
+            plain_slot_of(&app, entity),
+            expected_instance(&app, animator_of(&app, entity))
+        );
+    }
+
     /// The systems of `PostUpdate` that conflict with one of the plugin's and are not ordered
     /// against it, once the schedule has run.
     pub(crate) fn unordered_conflicts(app: &App) -> Vec<String> {
@@ -2856,7 +2946,7 @@ pub(crate) mod tests {
             app.world_mut()
                 .entity_mut(mesh)
                 .clone_and_spawn_with_opt_out(|builder| {
-                    builder.deny::<FadingFrom>();
+                    builder.deny::<VatFadingFrom>();
                 }),
         ];
         app.update();
@@ -2904,7 +2994,7 @@ pub(crate) mod tests {
                 .entity_mut(entity)
                 .clone_and_spawn_with_opt_out(move |builder| {
                     if !keep_way_back {
-                        builder.deny::<FadingFrom>();
+                        builder.deny::<VatFadingFrom>();
                     }
                 });
 
@@ -4915,7 +5005,7 @@ pub(crate) mod tests {
         blend_to(&mut app, entity, &run_clip, 0.5, Duration::ZERO);
         let (buffer, slot) = (blend_buffer_of(&app, entity), blend_slot_of(&app, entity));
 
-        let plain = app.world().get::<FadingFrom>(entity).unwrap().0.clone();
+        let plain = app.world().get::<VatFadingFrom>(entity).unwrap().0.clone();
         let red = Color::srgb(1.0, 0.0, 0.0);
         app.world_mut()
             .resource_mut::<Assets<VatStandardMaterial>>()

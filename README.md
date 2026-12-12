@@ -191,6 +191,27 @@ that blend material instead of its `MeshMaterial3d<VatStandardMaterial>`, so a q
 plain material component does not find it meanwhile. Every other mesh is drawn exactly as without
 the feature.
 
+Such a mesh has a `VatFadingFrom` component instead, whose `material()` is the plain material it
+returns to. To change the material of a mesh whether it is fading or not, query both and insert the
+new plain material; a fade goes on with it:
+
+```rust,ignore
+fn swap_material(
+    meshes: Query<(Entity, Option<&MeshMaterial3d<VatStandardMaterial>>, Option<&VatFadingFrom>)>,
+    mut commands: Commands,
+) {
+    for (mesh, plain, fading) in &meshes {
+        let Some(current) = plain.map(|m| &m.0).or(fading.map(VatFadingFrom::material)) else {
+            continue;
+        };
+        let replacement: Handle<VatStandardMaterial> = todo!("derive from `current`");
+        commands.entity(mesh).insert(MeshMaterial3d(replacement));
+    }
+}
+```
+
+A material made by copying a VAT material needs an `instance` buffer of its own.
+
 `VatTransitions` can be removed from an animator; it then cannot fade until one is added again.
 
 The first time a mesh and material combination fades or blends, the blend material's pipelines have
